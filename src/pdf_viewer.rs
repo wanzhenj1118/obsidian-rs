@@ -691,7 +691,13 @@ impl PdfViewer {
         );
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, palette: &ThemePalette, allow_keyboard: bool) {
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        palette: &ThemePalette,
+        allow_keyboard: bool,
+        allow_scroll: bool,
+    ) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         self.poll_rendered_pages(ui.ctx());
 
@@ -756,9 +762,7 @@ impl PdfViewer {
         }
 
         // Mouse wheel smooth scrolling (vertical + horizontal when zoomed) & trackpad pinch zoom
-        let hovered_viewport = ui
-            .input(|i| i.pointer.hover_pos())
-            .is_some_and(|p| viewport_rect.contains(p));
+        let hovered_viewport = allow_scroll && ui.rect_contains_pointer(viewport_rect);
         if hovered_viewport {
             let scroll_delta = ui.input(|i| i.smooth_scroll_delta);
             if scroll_delta.y.abs() > 0.01 {
@@ -2448,7 +2452,7 @@ mod tests {
             },
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    viewer.ui(ui, &palette, true);
+                    viewer.ui(ui, &palette, true, true);
                 });
             },
         );

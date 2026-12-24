@@ -84,6 +84,7 @@ pub struct EditorExtra<'a> {
     pub doc_path: Option<&'a Path>,
     pub vault_root: Option<&'a Path>,
     pub media: Option<&'a mut MediaRenderer>,
+    pub allow_scroll: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -414,6 +415,7 @@ impl LivePreviewEditor {
             doc_path: None,
             vault_root: None,
             media: None,
+            allow_scroll: true,
         };
         self.ui_with_extra(
             ui,
@@ -558,11 +560,11 @@ impl LivePreviewEditor {
             }
         }
 
-        // Smooth mouse wheel scrolling
+        // Smooth mouse wheel scrolling (respect layer hit-testing and blocking modals)
         let scroll_delta = ui.input(|i| i.smooth_scroll_delta.y);
-        let wheel_scrolled = viewport_rect.contains(
-            ui.input(|i| i.pointer.hover_pos().unwrap_or(Pos2::new(-1.0, -1.0))),
-        ) && scroll_delta.abs() > 0.01;
+        let wheel_scrolled = extra.allow_scroll
+            && ui.rect_contains_pointer(viewport_rect)
+            && scroll_delta.abs() > 0.01;
         if wheel_scrolled {
             self.scroll_y -= scroll_delta;
         }
@@ -7678,6 +7680,135 @@ mod tests {
         assert_eq!(doc.cursor_byte, doc.len_bytes());
         assert!(editor.reading_state().top_line < doc.len_lines());
         assert!(editor.reading_state().cursor_byte == doc.len_bytes());
+    }
+
+    #[test]
+    fn wheel_scroll_is_blocked_by_overlay_and_allow_scroll_flag() {
+        let mut md = String::new();
+        for i in 0..80 {
+            md.push_str(&format!("Paragraph {i} with enough content to scroll.\n\n"));
+        }
+        let mut doc = Document::new(&md);
+        let mut editor = LivePreviewEditor::new();
+        let mut math_renderer = MathRenderer::new();
+        let macros = MacroRegistry::default();
+        let palette = ThemePalette::obsidian_night();
+        let editor_id = egui::Id::unique("test_scroll_block_editor");
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
+        let center = screen.center();
+
+        let mut now = 0.0;
+        let wheel_input = |t: f64| egui::RawInput {
+            time: Some(t),
+            screen_rect: Some(screen),
+            focused: true,
+            events: vec![
+                Event::PointerMoved(center),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -120.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut run = |input: egui::RawInput, allow_scroll: bool, show_overlay: bool| -> f32 {
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut extra = EditorExtra {
+                        doc_path: None,
+                        vault_root: None,
+                        media: None,
+                        allow_scroll,
+                    };
+                    editor.ui_with_extra(
+                        ui,
+                        &mut doc,
+                        &mut math_renderer,
+                        &macros,
+                        &palette,
+                        16.0,
+                        &EditorFonts {
+                            regular: FontFamily::Proportional,
+                            bold: FontFamily::Proportional,
+                        },
+                        820.0,
+                        true,
+                        allow_scroll,
+                        editor_id,
+                        &mut extra,
+                    );
+                });
+                if show_overlay {
+                    egui::Area::new(egui::Id::unique("test_overlay_backdrop"))
+                        .order(egui::Order::Middle)
+                        .fixed_pos(screen.min)
+                        .show(ui.ctx(), |ui| {
+                            ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+                        });
+                }
+            });
+            out.textures_delta.clear();
+            editor.scroll_y
+        };
+
+        // Prime layout and layer hit-test with pointer over editor
+        now += 0.016;
+        let _ = run(
+            egui::RawInput {
+                time: Some(now),
+                screen_rect: Some(screen),
+                focused: true,
+                events: vec![Event::PointerMoved(center)],
+                ..Default::default()
+            },
+            true,
+            false,
+        );
+
+        // 1. Unobstructed scrolling with allow_scroll=true advances scroll_y
+        now += 0.016;
+        let after_unblocked = run(wheel_input(now), true, false);
+        assert!(
+            after_unblocked > 0.0,
+            "expected unobstructed wheel scroll to move editor, got {after_unblocked}"
+        );
+
+        // 2. allow_scroll=false blocks scrolling immediately (even on frame 0 without overlay)
+        now += 0.016;
+        let after_flag_blocked = run(wheel_input(now), false, false);
+        assert_eq!(
+            after_flag_blocked, after_unblocked,
+            "expected allow_scroll=false to block wheel scrolling"
+        );
+
+        // 3. A floating overlay (backdrop/modal) above the editor blocks scrolling via layer hit-test
+        // Prime the overlay layer for two frames so egui completes the Area's initial sizing pass
+        // (frame 0 is protected by `allow_scroll=false` in ObsidianApp).
+        for _ in 0..2 {
+            now += 0.016;
+            let _ = run(
+                egui::RawInput {
+                    time: Some(now),
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events: vec![Event::PointerMoved(center)],
+                    ..Default::default()
+                },
+                false,
+                true,
+            );
+        }
+        now += 0.016;
+        let after_overlay_blocked = run(wheel_input(now), true, true);
+        assert_eq!(
+            after_overlay_blocked, after_unblocked,
+            "expected overlay layer to block wheel scrolling underneath it"
+        );
     }
 }
 

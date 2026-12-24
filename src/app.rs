@@ -3682,8 +3682,24 @@ impl ObsidianApp {
         let mut should_save = false;
         let palette = self.palette.clone();
 
+        // Dim blocking backdrop (absorbs clicks/drags/scrolls without discarding unsaved edits)
+        let screen_rect = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("macros_modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen_rect.min)
+            .default_size(screen_rect.size())
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(screen_rect.size(), Sense::click_and_drag());
+                ui.painter().rect_filled(
+                    screen_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(if palette.dark { 120 } else { 55 }),
+                );
+            });
+
         egui::Window::new("∑ 自定义 LaTeX 宏")
             .open(&mut open)
+            .order(egui::Order::Foreground)
             .resizable(true)
             .collapsible(false)
             .default_size(Vec2::new(640.0, 460.0))
@@ -3713,6 +3729,7 @@ impl ObsidianApp {
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
+                            .id_salt("macros_editor_scroll")
                             .max_height(320.0)
                             .show(ui, |ui| {
                                 ui.add(
@@ -4030,11 +4047,11 @@ impl eframe::App for ObsidianApp {
         let font_size = self.config.font_size;
         let max_col_width = self.config.editor_max_width;
         let live_preview = self.config.live_preview;
-        let any_modal_open = self.show_macros_modal
+        let blocking_modal_open = self.show_macros_modal
             || self.show_quick_switcher
             || self.show_export_pdf_modal
-            || self.show_find_bar
             || self.pending_close_tab.is_some();
+        let any_modal_open = blocking_modal_open || self.show_find_bar;
 
         let mut pdf_state_to_persist: Option<(PathBuf, PdfReadingState)> = None;
         let mut markdown_state_to_persist: Option<(PathBuf, MarkdownReadingState)> = None;
@@ -4063,7 +4080,7 @@ impl eframe::App for ObsidianApp {
                                 .collect();
                             if let TabContent::Pdf { viewer } = &mut tab.content {
                                 viewer.render_toolbar(ui, &parts, &palette);
-                                viewer.ui(ui, &palette, !any_modal_open);
+                                viewer.ui(ui, &palette, !any_modal_open, !blocking_modal_open);
                                 if let Some(state) = viewer.take_debounced_save() {
                                     pdf_state_to_persist = Some((tab.path.clone(), state));
                                 }
@@ -4138,6 +4155,7 @@ impl eframe::App for ObsidianApp {
                                     doc_path: Some(&tab_path),
                                     vault_root: vault_root_clone.as_deref(),
                                     media: Some(&mut self.media_renderer),
+                                    allow_scroll: !blocking_modal_open,
                                 };
                                 let actions = editor.ui_with_extra(
                                     ui,
