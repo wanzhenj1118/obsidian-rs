@@ -3,6 +3,7 @@ name = "obsidian-rs"
 version = "0.1.0"
 edition = "2024"
 description = "Lightweight pure-Rust Obsidian-style Markdown + LaTeX Live Preview editor"
+license-file = "LICENSE"
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = [

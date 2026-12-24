@@ -144,3 +144,7 @@ cargo build --release
 
 - **macOS (arm64)** 为主力支持平台（Metal/wgpu、CoreText、CoreGraphics PDF 阅读与导出、ImageIO 解码、FSEvents）。
 - 非 macOS 平台保留 PNG 解码回退及 PDF 模块的安全编译桩。
+
+## 许可证
+
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)（`LicenseRef-MITNC-1.0`）——对除 Anthropic, PBC 及其关联方、人员和自动化系统之外的所有个人与实体授予类似 MIT 的宽松使用权限（属于 source-available 协议，非 OSI 认证的开源协议）。

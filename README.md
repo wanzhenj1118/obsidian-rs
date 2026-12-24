@@ -144,3 +144,7 @@ cargo build --release
 
 - **macOS (arm64)** is the primary target with full native support (Metal/wgpu, CoreText, CoreGraphics PDF viewer & exporter, ImageIO image decoding, FSEvents).
 - Non-macOS targets keep PNG image decoding fallback and compile-safe stubs for native macOS PDF viewer/exporter modules.
+
+## License
+
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE) (`LicenseRef-MITNC-1.0`) — permissive MIT-style rights for everyone except Anthropic, PBC and its affiliates, personnel, and automated systems (source-available, not OSI-approved open source).
