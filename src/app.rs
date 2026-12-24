@@ -1,0 +1,4549 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use egui::{
+    Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Pos2, Rect, RichText,
+    Sense, Stroke, StrokeKind, Vec2,
+};
+
+use crate::config::{AppConfig, PdfReadingState};
+use crate::document::{BlockKind, Document, InlineSpanKind};
+use crate::editor::{EditorAction, EditorFonts, FormatKind, LivePreviewEditor};
+use crate::file_tree::{FileTree, TreeAction};
+use crate::icons::{icon_button, paint_icon, Icon};
+use crate::macros::{vault_macros_path, MacroRegistry};
+use crate::math_renderer::MathRenderer;
+use crate::media_renderer::MediaRenderer;
+use crate::pdf_export::{export_markdown_to_pdf, PdfExportOptions, PdfFontStyle, PdfPaperSize};
+use crate::pdf_viewer::{is_pdf_path, PdfViewer};
+use crate::sample_vault::ensure_demo_vault;
+use crate::theme::{
+    discover_available_fonts, ensure_editor_font_loaded, EditorFontPreset, ThemeId, ThemePalette,
+};
+use crate::vault_index::{find_all_in_text, FileSearchResult, VaultIndex};
+use crate::watcher::{VaultWatcher, WatchEvent};
+
+enum TabContent {
+    Markdown {
+        doc: Document,
+        editor: LivePreviewEditor,
+        external_conflict: bool,
+    },
+    Pdf {
+        viewer: PdfViewer,
+    },
+}
+
+struct EditorTab {
+    path: PathBuf,
+    title: String,
+    content: TabContent,
+}
+
+impl EditorTab {
+    fn from_markdown(path: PathBuf, content: &str) -> Self {
+        let title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("未命名")
+            .to_string();
+        Self {
+            path,
+            title,
+            content: TabContent::Markdown {
+                doc: Document::new(content),
+                editor: LivePreviewEditor::new(),
+                external_conflict: false,
+            },
+        }
+    }
+
+    fn from_pdf(path: PathBuf, saved: Option<PdfReadingState>, ctx: egui::Context) -> Self {
+        let title = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("PDF 文档")
+            .to_string();
+        let viewer = PdfViewer::open(path.clone(), saved, ctx);
+        Self {
+            path,
+            title,
+            content: TabContent::Pdf { viewer },
+        }
+    }
+
+    fn is_pdf(&self) -> bool {
+        matches!(self.content, TabContent::Pdf { .. })
+    }
+
+    fn is_dirty(&self) -> bool {
+        match &self.content {
+            TabContent::Markdown { doc, .. } => doc.is_dirty(),
+            TabContent::Pdf { .. } => false,
+        }
+    }
+
+    fn reset_layout_cache(&mut self) {
+        if let TabContent::Markdown { editor, .. } = &mut self.content {
+            editor.reset_layout_cache();
+        }
+    }
+
+    fn request_focus(&mut self) {
+        if let TabContent::Markdown { editor, .. } = &mut self.content {
+            editor.request_focus();
+        }
+    }
+}
+
+enum PaletteItemKind {
+    OpenFile(PathBuf),
+    Action(&'static str),
+    SetTheme(ThemeId),
+    SetFont(String),
+}
+
+struct PaletteEntry {
+    title: String,
+    subtitle: String,
+    badge: &'static str,
+    kind: PaletteItemKind,
+}
+
+pub struct ObsidianApp {
+    config: AppConfig,
+    palette: ThemePalette,
+    available_fonts: Vec<EditorFontPreset>,
+    loaded_fonts: HashSet<String>,
+    editor_fonts: EditorFonts,
+    vault_root: Option<PathBuf>,
+    file_tree: FileTree,
+    watcher: Option<VaultWatcher>,
+    tabs: Vec<EditorTab>,
+    active_tab_idx: usize,
+    math_renderer: MathRenderer,
+    media_renderer: MediaRenderer,
+    vault_index: VaultIndex,
+    vault_macros: MacroRegistry,
+    vault_macros_raw: String,
+    show_macros_modal: bool,
+    macros_draft: String,
+    show_appearance_popover: bool,
+    pdf_outline_show_pages: bool,
+    left_panel_search: bool,
+    right_panel_backlinks: bool,
+    show_unlinked_mentions: bool,
+    fulltext_query: String,
+    fulltext_case_sensitive: bool,
+    fulltext_results: Vec<FileSearchResult>,
+    fulltext_last_query: String,
+    fulltext_last_case: bool,
+    fulltext_dirty: bool,
+    fulltext_just_opened: bool,
+    show_find_bar: bool,
+    find_query: String,
+    find_case_sensitive: bool,
+    find_active_idx: usize,
+    find_just_opened: bool,
+    show_export_pdf_modal: bool,
+    export_pdf_paper: PdfPaperSize,
+    export_pdf_font: PdfFontStyle,
+    export_pdf_hf: bool,
+    export_pdf_open_after: bool,
+    show_quick_switcher: bool,
+    quick_switcher_query: String,
+    quick_switcher_selected: usize,
+    quick_switcher_just_opened: bool,
+    status_toast: Option<(String, Instant)>,
+    pending_close_tab: Option<usize>,
+    recent_self_writes: HashMap<PathBuf, Instant>,
+    startup_ms: f32,
+    launch_instant: Instant,
+    perf_logged: bool,
+    theme_applied: bool,
+    egui_ctx: egui::Context,
+}
+
+impl ObsidianApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        cli_vault: Option<PathBuf>,
+        launch_instant: Instant,
+    ) -> Self {
+        if std::env::var_os("OBSIDIAN_RS_LOG_PERF").is_some() {
+            eprintln!(
+                "PERF: app_new_enter_ms={:.2}",
+                launch_instant.elapsed().as_secs_f32() * 1000.0
+            );
+        }
+        let mut config = AppConfig::load();
+        let theme_id = ThemeId::from_str_or_dark(&config.theme_id, config.dark_mode);
+        config.theme_id = theme_id.as_str().to_string();
+        config.dark_mode = theme_id.is_dark();
+
+        let palette = ThemePalette::from_id(theme_id);
+        crate::theme::register_fonts(&cc.egui_ctx);
+        let available_fonts = discover_available_fonts();
+        let mut loaded_fonts = HashSet::new();
+        let active_font = available_fonts
+            .iter()
+            .find(|f| f.id == config.font_family)
+            .unwrap_or(&available_fonts[0]);
+        config.font_family = active_font.id.clone();
+        ensure_editor_font_loaded(&cc.egui_ctx, active_font, &mut loaded_fonts);
+        let editor_fonts = EditorFonts {
+            regular: active_font.regular_family(),
+            bold: active_font.bold_family(),
+        };
+        palette.apply_to_ctx(&cc.egui_ctx);
+
+        let vault_path = cli_vault
+            .or_else(|| config.vault_path.clone().filter(|p| p.exists()))
+            .or_else(|| {
+                directories::UserDirs::new().and_then(|u| {
+                    u.document_dir()
+                        .map(|d| d.join("Obsidian-RS Demo"))
+                        .or_else(|| Some(u.home_dir().join("Obsidian-RS Demo")))
+                })
+            });
+
+        if let Some(ref vp) = vault_path {
+            if !vp.exists()
+                || std::fs::read_dir(vp)
+                    .map(|mut d| d.next().is_none())
+                    .unwrap_or(false)
+            {
+                let _ = ensure_demo_vault(vp);
+            }
+            config.vault_path = Some(vp.clone());
+        }
+
+        let mut app = Self {
+            config,
+            palette,
+            available_fonts,
+            loaded_fonts,
+            editor_fonts,
+            vault_root: None,
+            file_tree: FileTree::new(),
+            watcher: None,
+            tabs: Vec::new(),
+            active_tab_idx: 0,
+            math_renderer: MathRenderer::new(),
+            media_renderer: MediaRenderer::new(),
+            vault_index: VaultIndex::new(),
+            vault_macros: MacroRegistry::new(),
+            vault_macros_raw: String::new(),
+            show_macros_modal: false,
+            macros_draft: String::new(),
+            show_appearance_popover: false,
+            pdf_outline_show_pages: false,
+            left_panel_search: false,
+            right_panel_backlinks: false,
+            show_unlinked_mentions: false,
+            fulltext_query: String::new(),
+            fulltext_case_sensitive: false,
+            fulltext_results: Vec::new(),
+            fulltext_last_query: String::new(),
+            fulltext_last_case: false,
+            fulltext_dirty: true,
+            fulltext_just_opened: false,
+            show_find_bar: false,
+            find_query: String::new(),
+            find_case_sensitive: false,
+            find_active_idx: 0,
+            find_just_opened: false,
+            show_export_pdf_modal: false,
+            export_pdf_paper: PdfPaperSize::A4,
+            export_pdf_font: PdfFontStyle::Sans,
+            export_pdf_hf: true,
+            export_pdf_open_after: true,
+            show_quick_switcher: false,
+            quick_switcher_query: String::new(),
+            quick_switcher_selected: 0,
+            quick_switcher_just_opened: false,
+            status_toast: None,
+            pending_close_tab: None,
+            recent_self_writes: HashMap::new(),
+            startup_ms: 0.0,
+            launch_instant,
+            perf_logged: false,
+            theme_applied: true,
+            egui_ctx: cc.egui_ctx.clone(),
+        };
+
+        if let Some(vp) = vault_path {
+            app.open_vault(vp, true);
+        }
+
+        app.startup_ms = launch_instant.elapsed().as_secs_f32() * 1000.0;
+        if std::env::var_os("OBSIDIAN_RS_LOG_PERF").is_some() {
+            eprintln!("PERF: app_new_done_ms={:.2}", app.startup_ms);
+        }
+        app
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.status_toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn focus_active_editor(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+            tab.request_focus();
+        }
+    }
+
+    fn set_theme(&mut self, theme_id: ThemeId) {
+        self.config.theme_id = theme_id.as_str().to_string();
+        self.config.dark_mode = theme_id.is_dark();
+        self.palette = ThemePalette::from_id(theme_id);
+        self.palette.apply_to_ctx(&self.egui_ctx);
+        self.math_renderer.invalidate_all();
+        self.save_config();
+    }
+
+    fn set_font_family(&mut self, font_id: &str) {
+        let Some(preset) = self
+            .available_fonts
+            .iter()
+            .find(|f| f.id == font_id)
+            .cloned()
+        else {
+            return;
+        };
+        ensure_editor_font_loaded(&self.egui_ctx, &preset, &mut self.loaded_fonts);
+        self.config.font_family = preset.id.clone();
+        self.editor_fonts = EditorFonts {
+            regular: preset.regular_family(),
+            bold: preset.bold_family(),
+        };
+        for tab in &mut self.tabs {
+            tab.reset_layout_cache();
+        }
+        self.set_toast(format!("已切换字体：{}", preset.display_name));
+        self.save_config();
+    }
+
+    fn toggle_theme_polarity(&mut self) {
+        let next = self.palette.id.toggled_polarity();
+        self.set_theme(next);
+    }
+
+    fn open_quick_switcher(&mut self) {
+        self.show_quick_switcher = true;
+        self.show_appearance_popover = false;
+        self.quick_switcher_query.clear();
+        self.quick_switcher_selected = 0;
+        self.quick_switcher_just_opened = true;
+    }
+
+    fn open_vault(&mut self, path: PathBuf, restore_tabs: bool) {
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        self.vault_root = Some(canonical.clone());
+        self.config.vault_path = Some(canonical.clone());
+        self.file_tree.set_root(canonical.clone());
+        self.vault_index.set_root(canonical.clone());
+        self.fulltext_dirty = true;
+
+        let (raw_macros, reg) = MacroRegistry::load_from_vault(&canonical);
+        self.vault_macros_raw = raw_macros.clone();
+        self.macros_draft = raw_macros;
+        self.vault_macros = reg;
+        self.math_renderer.invalidate_all();
+
+        match VaultWatcher::start(&canonical, self.egui_ctx.clone()) {
+            Ok(w) => self.watcher = Some(w),
+            Err(e) => {
+                self.watcher = None;
+                self.set_toast(format!("文件监听启动失败: {e}"));
+            }
+        }
+
+        self.tabs.clear();
+        self.active_tab_idx = 0;
+
+        if restore_tabs {
+            let saved_tabs = self.config.open_tabs.clone();
+            let saved_active = self.config.active_tab.clone();
+            for p in saved_tabs {
+                if p.is_file() && (p.starts_with(&canonical) || is_pdf_path(&p)) {
+                    self.open_file(p);
+                }
+            }
+            if let Some(act) = saved_active {
+                if let Some(idx) = self.tabs.iter().position(|t| t.path == act) {
+                    self.active_tab_idx = idx;
+                }
+            }
+        }
+
+        if self.tabs.is_empty() {
+            let files = self.file_tree.all_markdown_files();
+            if let Some(welcome) = files
+                .iter()
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.contains("欢迎"))
+                })
+                .or_else(|| files.first())
+            {
+                self.open_file(welcome.clone());
+            }
+        }
+
+        self.focus_active_editor();
+        self.save_config();
+    }
+
+    fn open_file(&mut self, path: PathBuf) {
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        if let Some(idx) = self.tabs.iter().position(|t| t.path == canonical) {
+            self.active_tab_idx = idx;
+            self.focus_active_editor();
+            self.save_config();
+            return;
+        }
+        if is_pdf_path(&canonical) {
+            let saved = self.config.pdf_positions.get(&canonical).cloned();
+            let restored_page = saved.as_ref().map(|s| s.page).unwrap_or(0);
+            let tab = EditorTab::from_pdf(canonical, saved, self.egui_ctx.clone());
+            let page_count = match &tab.content {
+                TabContent::Pdf { viewer } => viewer.page_count(),
+                _ => 0,
+            };
+            self.tabs.push(tab);
+            self.active_tab_idx = self.tabs.len() - 1;
+            if restored_page > 0 && restored_page < page_count {
+                self.set_toast(format!("已恢复至第 {} / {} 页", restored_page + 1, page_count));
+            }
+            self.save_config();
+            return;
+        }
+        let Ok(content) = std::fs::read_to_string(&canonical) else {
+            self.set_toast("无法读取文件");
+            return;
+        };
+        let tab = EditorTab::from_markdown(canonical, &content);
+        self.tabs.push(tab);
+        self.active_tab_idx = self.tabs.len() - 1;
+        self.focus_active_editor();
+        self.save_config();
+    }
+
+    fn resolve_link_path(&self, raw_path: &str) -> Option<PathBuf> {
+        let normalized = raw_path.replace('\\', "/");
+        let trimmed = normalized.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+
+        let try_candidate = |base: &Path, rel: &str| -> Option<PathBuf> {
+            let direct = base.join(rel);
+            if direct.is_file() {
+                return Some(direct);
+            }
+            if Path::new(rel).extension().is_none() {
+                let with_md = base.join(format!("{rel}.md"));
+                if with_md.is_file() {
+                    return Some(with_md);
+                }
+            }
+            None
+        };
+
+        // 1. Absolute path
+        let as_path = Path::new(trimmed);
+        if as_path.is_absolute() {
+            if as_path.is_file() {
+                return Some(as_path.to_path_buf());
+            }
+            if as_path.extension().is_none() {
+                let with_md = PathBuf::from(format!("{trimmed}.md"));
+                if with_md.is_file() {
+                    return Some(with_md);
+                }
+            }
+        }
+
+        // 2. Relative to active file's parent directory
+        if let Some(active_dir) = self
+            .tabs
+            .get(self.active_tab_idx)
+            .and_then(|t| t.path.parent())
+        {
+            if let Some(found) = try_candidate(active_dir, trimmed) {
+                return Some(found);
+            }
+        }
+
+        // 3. Relative to vault root (including leading `/` vault-relative paths)
+        if let Some(root) = self.vault_root.as_deref() {
+            let vault_rel = trimmed.trim_start_matches('/');
+            if let Some(found) = try_candidate(root, vault_rel) {
+                return Some(found);
+            }
+        }
+
+        // 4. Vault-wide WikiLink / filename / stem fallback
+        self.file_tree.resolve_wikilink(trimmed)
+    }
+
+    fn jump_active_markdown_anchor(&mut self, frag: &str, opened_new_file: bool) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab_idx) else {
+            return;
+        };
+        let TabContent::Markdown { doc, editor, .. } = &mut tab.content else {
+            return;
+        };
+        if frag.is_empty() {
+            editor.jump_to_byte(doc, 0);
+            return;
+        }
+        if let Some(pos) = doc.find_heading_byte(frag) {
+            editor.jump_to_byte(doc, pos);
+        } else if opened_new_file {
+            self.set_toast(format!("已打开文件，未找到标题: {frag}"));
+        } else {
+            self.set_toast(format!("本文件未找到标题: {frag}"));
+        }
+    }
+
+    fn handle_markdown_link(&mut self, raw_target: &str, is_wikilink: bool) {
+        let trimmed = raw_target
+            .trim()
+            .trim_start_matches('<')
+            .trim_end_matches('>')
+            .trim();
+        if trimmed.is_empty() {
+            return;
+        }
+
+        // External web / mailto links -> open with macOS default handler
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("mailto:")
+        {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = std::process::Command::new("open").arg(trimmed).spawn();
+            }
+            return;
+        }
+
+        // Split optional `#anchor`
+        let (raw_path, has_hash, raw_frag) = match trimmed.split_once('#') {
+            Some((p, f)) => (p.trim(), true, f.trim()),
+            None => (trimmed, false, ""),
+        };
+
+        let raw_path_no_scheme = raw_path
+            .strip_prefix("file://localhost")
+            .or_else(|| raw_path.strip_prefix("file://"))
+            .unwrap_or(raw_path);
+        let path_part = crate::document::percent_decode(raw_path_no_scheme)
+            .trim()
+            .to_string();
+        let frag = crate::document::percent_decode(raw_frag).trim().to_string();
+
+        // Same-file anchor: `#heading`, `[顶部](#)`, `[[#heading]]`
+        if path_part.is_empty() {
+            if has_hash {
+                self.jump_active_markdown_anchor(&frag, false);
+            }
+            return;
+        }
+
+        // File link: resolve target path
+        if let Some(resolved) = self.resolve_link_path(&path_part) {
+            let resolved_canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+            let active_path = self.tabs.get(self.active_tab_idx).map(|t| t.path.clone());
+
+            // Target points to the currently open file -> jump in place without opening another tab
+            if active_path.as_ref() == Some(&resolved_canon) {
+                if has_hash {
+                    if is_pdf_path(&resolved_canon) {
+                        if let Some(p1) = parse_pdf_page_anchor(&frag) {
+                            if let Some(TabContent::Pdf { viewer }) =
+                                self.tabs.get_mut(self.active_tab_idx).map(|t| &mut t.content)
+                            {
+                                viewer.jump_to_page(p1 - 1);
+                            }
+                        }
+                    } else {
+                        self.jump_active_markdown_anchor(&frag, false);
+                    }
+                }
+                return;
+            }
+
+            // Different file -> open in a new tab (or switch to it if already open)
+            if !is_pdf_path(&resolved_canon) && std::fs::read_to_string(&resolved_canon).is_err() {
+                // Non-UTF8 binary file (e.g. image/archive) -> delegate to macOS Finder/default app
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = std::process::Command::new("open")
+                        .arg(&resolved_canon)
+                        .spawn();
+                }
+                return;
+            }
+
+            self.open_file(resolved_canon.clone());
+            if has_hash {
+                if is_pdf_path(&resolved_canon) {
+                    if let Some(p1) = parse_pdf_page_anchor(&frag) {
+                        if let Some(TabContent::Pdf { viewer }) =
+                            self.tabs.get_mut(self.active_tab_idx).map(|t| &mut t.content)
+                        {
+                            viewer.jump_to_page(p1 - 1);
+                            self.set_toast(format!("已跳转至第 {} 页", p1));
+                        }
+                    }
+                } else {
+                    self.jump_active_markdown_anchor(&frag, true);
+                }
+            }
+        } else if is_wikilink && !is_pdf_path(Path::new(&path_part)) {
+            if let Some(root) = self.vault_root.clone() {
+                let target_rel = path_part.trim_start_matches('/');
+                let p = if Path::new(target_rel).extension().is_some() {
+                    root.join(target_rel)
+                } else {
+                    root.join(format!("{target_rel}.md"))
+                };
+                self.create_file_at(p);
+            }
+        } else {
+            self.set_toast(format!("未找到链接目标: {path_part}"));
+        }
+    }
+
+    fn pick_pdf_dialog(&mut self) {
+        if let Some(file) = rfd::FileDialog::new()
+            .set_title("选择要阅读的 PDF 文件")
+            .add_filter("PDF 文档", &["pdf", "PDF"])
+            .pick_file()
+        {
+            self.open_file(file);
+        }
+    }
+
+    fn save_tab(&mut self, idx: usize) {
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return;
+        };
+        let TabContent::Markdown {
+            doc,
+            external_conflict,
+            ..
+        } = &mut tab.content
+        else {
+            self.save_config();
+            self.set_toast("已记忆当前 PDF 阅读位置");
+            return;
+        };
+        let text = doc.full_text();
+        if let Some(parent) = tab.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::write(&tab.path, &text) {
+            Ok(()) => {
+                doc.mark_saved();
+                *external_conflict = false;
+                let path = tab.path.clone();
+                let title = tab.title.clone();
+                self.vault_index.update_live_content(&path, &text);
+                self.fulltext_dirty = true;
+                self.recent_self_writes.insert(path, Instant::now());
+                self.set_toast(format!("已保存 {title}"));
+            }
+            Err(e) => {
+                self.set_toast(format!("保存失败: {e}"));
+            }
+        }
+    }
+
+    fn save_active_tab(&mut self) {
+        if !self.tabs.is_empty() {
+            self.save_tab(self.active_tab_idx);
+        }
+    }
+
+    fn create_new_note_auto(&mut self) {
+        let Some(root) = self.vault_root.clone() else {
+            return;
+        };
+        let mut idx = 1usize;
+        let path = loop {
+            let name = if idx == 1 {
+                "未命名笔记.md".to_string()
+            } else {
+                format!("未命名笔记 {idx}.md")
+            };
+            let candidate = root.join(name);
+            if !candidate.exists() {
+                break candidate;
+            }
+            idx += 1;
+        };
+        self.create_file_at(path);
+    }
+
+    fn create_file_at(&mut self, path: PathBuf) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if !path.exists() {
+            let title = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("新笔记");
+            let initial = format!("# {title}\n\n");
+            if let Err(e) = std::fs::write(&path, initial) {
+                self.set_toast(format!("创建文件失败: {e}"));
+                return;
+            }
+        }
+        self.file_tree.refresh();
+        self.open_file(path);
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+            if let TabContent::Markdown { doc, editor, .. } = &mut tab.content {
+                let end = doc.len_bytes();
+                doc.set_cursor(end, false);
+                editor.request_focus();
+            }
+        }
+    }
+
+    fn close_tab(&mut self, idx: usize, force: bool) {
+        let Some(tab) = self.tabs.get(idx) else {
+            return;
+        };
+        if !force && tab.is_dirty() {
+            self.pending_close_tab = Some(idx);
+            return;
+        }
+        if let TabContent::Pdf { viewer } = &tab.content {
+            self.config
+                .pdf_positions
+                .insert(tab.path.clone(), viewer.reading_state());
+        }
+        self.tabs.remove(idx);
+        if self.active_tab_idx >= self.tabs.len() && !self.tabs.is_empty() {
+            self.active_tab_idx = self.tabs.len() - 1;
+        }
+        self.focus_active_editor();
+        self.save_config();
+    }
+
+    fn poll_watcher(&mut self) {
+        let mut events = Vec::new();
+        if let Some(w) = &self.watcher {
+            while let Some(ev) = w.try_recv() {
+                events.push(ev);
+            }
+        }
+        if events.is_empty() {
+            return;
+        }
+
+        self.recent_self_writes
+            .retain(|_, t| t.elapsed().as_secs_f32() < 1.5);
+
+        let mut tree_dirty = false;
+        let mut reloaded_any = false;
+
+        for ev in events {
+            match ev {
+                WatchEvent::TreeChanged => {
+                    tree_dirty = true;
+                }
+                WatchEvent::MacrosChanged => {
+                    if let Some(root) = self.vault_root.clone() {
+                        let self_wrote = self
+                            .recent_self_writes
+                            .contains_key(&vault_macros_path(&root));
+                        let (raw, reg) = MacroRegistry::load_from_vault(&root);
+                        self.vault_macros_raw = raw.clone();
+                        if !self.show_macros_modal {
+                            self.macros_draft = raw;
+                        }
+                        self.vault_macros = reg;
+                        self.math_renderer.invalidate_all();
+                        if !self_wrote {
+                            self.set_toast("已同步外部宏定义");
+                        }
+                    }
+                }
+                WatchEvent::FilesChanged(paths) => {
+                    for p in paths {
+                        let canon = std::fs::canonicalize(&p).unwrap_or(p.clone());
+                        if self.recent_self_writes.contains_key(&canon)
+                            || self.recent_self_writes.contains_key(&p)
+                        {
+                            continue;
+                        }
+                        if let Some(tab) = self
+                            .tabs
+                            .iter_mut()
+                            .find(|t| t.path == canon || t.path == p)
+                        {
+                            if let TabContent::Markdown {
+                                doc,
+                                editor,
+                                external_conflict,
+                            } = &mut tab.content
+                            {
+                                if let Ok(disk_content) = std::fs::read_to_string(&tab.path) {
+                                    let disk_norm = disk_content.replace("\r\n", "\n");
+                                    let cur_text = doc.full_text();
+                                    if disk_norm == cur_text {
+                                        *external_conflict = false;
+                                        continue;
+                                    }
+                                    if doc.is_dirty() {
+                                        *external_conflict = true;
+                                    } else {
+                                        doc.replace_all_from_disk(&disk_norm);
+                                        editor.reset_layout_cache();
+                                        *external_conflict = false;
+                                        reloaded_any = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if tree_dirty {
+            self.file_tree.refresh();
+            self.vault_index.mark_dirty();
+            self.fulltext_dirty = true;
+        }
+        if reloaded_any {
+            self.set_toast("已自动同步外部文件修改");
+        }
+    }
+
+    fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        let mut actions = Vec::new();
+        ctx.input(|i| {
+            let m = i.modifiers;
+            if i.key_pressed(Key::Escape) {
+                actions.push("escape");
+            } else if m.command && i.key_pressed(Key::P) {
+                actions.push("quick_switcher");
+            } else if m.command && i.key_pressed(Key::S) {
+                actions.push("save");
+            } else if m.command && (i.key_pressed(Key::N) || i.key_pressed(Key::T)) {
+                actions.push("new");
+            } else if m.command && i.key_pressed(Key::W) {
+                actions.push("close");
+            } else if m.command && m.shift && i.key_pressed(Key::O) {
+                actions.push("toggle_outline");
+            } else if m.command && m.shift && i.key_pressed(Key::F) {
+                actions.push("global_search");
+            } else if m.command && m.shift && i.key_pressed(Key::E) {
+                actions.push("export_pdf");
+            } else if m.command && m.shift && i.key_pressed(Key::Enter) {
+                actions.push("toggle_zen");
+            } else if m.command && !m.shift && i.key_pressed(Key::F) {
+                actions.push("find_in_file");
+            } else if m.command && i.key_pressed(Key::O) {
+                actions.push("open_vault");
+            } else if m.command && i.key_pressed(Key::Backslash) {
+                actions.push("toggle_sidebar");
+            } else if m.command && (i.key_pressed(Key::E) || i.key_pressed(Key::Slash)) {
+                actions.push("toggle_mode");
+            } else if m.command && m.shift && i.key_pressed(Key::L) {
+                actions.push("toggle_theme");
+            } else if m.command && (i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus)) {
+                actions.push("font_up");
+            } else if m.command && i.key_pressed(Key::Minus) {
+                actions.push("font_down");
+            } else if m.command && m.shift && i.key_pressed(Key::CloseBracket) {
+                actions.push("next_tab");
+            } else if m.command && m.shift && i.key_pressed(Key::OpenBracket) {
+                actions.push("prev_tab");
+            }
+        });
+
+        for a in actions {
+            match a {
+                "escape" => {
+                    if self.show_quick_switcher {
+                        self.show_quick_switcher = false;
+                        self.focus_active_editor();
+                    } else if self.show_export_pdf_modal {
+                        self.show_export_pdf_modal = false;
+                        self.focus_active_editor();
+                    } else if self.show_find_bar {
+                        self.show_find_bar = false;
+                        self.focus_active_editor();
+                    } else if self.show_appearance_popover {
+                        self.show_appearance_popover = false;
+                        self.focus_active_editor();
+                    } else if self.show_macros_modal {
+                        self.show_macros_modal = false;
+                        self.focus_active_editor();
+                    } else if self.pending_close_tab.is_some() {
+                        self.pending_close_tab = None;
+                        self.focus_active_editor();
+                    }
+                }
+                "quick_switcher" => {
+                    if self.show_quick_switcher {
+                        self.show_quick_switcher = false;
+                        self.focus_active_editor();
+                    } else {
+                        self.open_quick_switcher();
+                    }
+                }
+                "save" => self.save_active_tab(),
+                "new" => self.create_new_note_auto(),
+                "close" => {
+                    if !self.tabs.is_empty() {
+                        self.close_tab(self.active_tab_idx, false);
+                    }
+                }
+                "open_vault" => self.pick_vault_dialog(),
+                "toggle_sidebar" => {
+                    if self.config.zen_mode {
+                        self.config.zen_mode = false;
+                        self.config.sidebar_open = true;
+                    } else {
+                        self.config.sidebar_open = !self.config.sidebar_open;
+                    }
+                    self.save_config();
+                }
+                "toggle_outline" => {
+                    if self.config.zen_mode {
+                        self.config.zen_mode = false;
+                        self.config.outline_open = true;
+                    } else {
+                        self.config.outline_open = !self.config.outline_open;
+                    }
+                    self.save_config();
+                }
+                "global_search" => {
+                    self.config.zen_mode = false;
+                    self.config.sidebar_open = true;
+                    self.left_panel_search = true;
+                    self.fulltext_dirty = true;
+                    self.fulltext_just_opened = true;
+                    self.save_config();
+                }
+                "find_in_file" => {
+                    if self.tabs.get(self.active_tab_idx).is_some_and(|t| !t.is_pdf()) {
+                        self.show_find_bar = true;
+                        self.find_just_opened = true;
+                    }
+                }
+                "export_pdf" => {
+                    if self.tabs.get(self.active_tab_idx).is_some_and(|t| !t.is_pdf()) {
+                        self.show_export_pdf_modal = true;
+                    } else {
+                        self.set_toast("请先打开一个 Markdown 笔记");
+                    }
+                }
+                "toggle_zen" => {
+                    self.config.zen_mode = !self.config.zen_mode;
+                    self.save_config();
+                    self.set_toast(if self.config.zen_mode {
+                        "已进入专注写作模式 (Cmd+Shift+Enter 退出)"
+                    } else {
+                        "已退出专注模式"
+                    });
+                }
+                "toggle_mode" => {
+                    self.config.live_preview = !self.config.live_preview;
+                    for tab in &mut self.tabs {
+                        tab.reset_layout_cache();
+                    }
+                    self.save_config();
+                }
+                "toggle_theme" => self.toggle_theme_polarity(),
+                "font_up" => {
+                    if let Some(TabContent::Pdf { viewer }) =
+                        self.tabs.get_mut(self.active_tab_idx).map(|t| &mut t.content)
+                    {
+                        viewer.zoom_in();
+                    } else {
+                        self.config.font_size = (self.config.font_size + 1.0).min(26.0);
+                        self.save_config();
+                    }
+                }
+                "font_down" => {
+                    if let Some(TabContent::Pdf { viewer }) =
+                        self.tabs.get_mut(self.active_tab_idx).map(|t| &mut t.content)
+                    {
+                        viewer.zoom_out();
+                    } else {
+                        self.config.font_size = (self.config.font_size - 1.0).max(12.0);
+                        self.save_config();
+                    }
+                }
+                "next_tab" if !self.tabs.is_empty() => {
+                    self.active_tab_idx = (self.active_tab_idx + 1) % self.tabs.len();
+                    self.focus_active_editor();
+                    self.save_config();
+                }
+                "prev_tab" if !self.tabs.is_empty() => {
+                    self.active_tab_idx =
+                        (self.active_tab_idx + self.tabs.len() - 1) % self.tabs.len();
+                    self.focus_active_editor();
+                    self.save_config();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn pick_vault_dialog(&mut self) {
+        if let Some(folder) = rfd::FileDialog::new()
+            .set_title("选择 Obsidian 仓库文件夹")
+            .pick_folder()
+        {
+            self.open_vault(folder, false);
+        }
+    }
+
+    fn handle_tree_actions(&mut self, actions: Vec<TreeAction>) {
+        for action in actions {
+            match action {
+                TreeAction::OpenFile(p) => self.open_file(p),
+                TreeAction::CreateFile(p) => self.create_file_at(p),
+                TreeAction::CreateFolder(p) => {
+                    let _ = std::fs::create_dir_all(&p);
+                    self.file_tree.refresh();
+                }
+                TreeAction::Rename { old, new } => {
+                    if std::fs::rename(&old, &new).is_ok() {
+                        let new_canon = std::fs::canonicalize(&new).unwrap_or(new);
+                        for tab in &mut self.tabs {
+                            if tab.path == old {
+                                tab.path = new_canon.clone();
+                                tab.title = new_canon
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("未命名")
+                                    .to_string();
+                            }
+                        }
+                        self.file_tree.refresh();
+                        self.save_config();
+                    }
+                }
+                TreeAction::Delete(p) => {
+                    let ok = if p.is_dir() {
+                        std::fs::remove_dir_all(&p).is_ok()
+                    } else {
+                        std::fs::remove_file(&p).is_ok()
+                    };
+                    if ok {
+                        self.tabs.retain(|t| !t.path.starts_with(&p));
+                        if self.active_tab_idx >= self.tabs.len() && !self.tabs.is_empty() {
+                            self.active_tab_idx = self.tabs.len() - 1;
+                        }
+                        self.file_tree.refresh();
+                        self.save_config();
+                    }
+                }
+                TreeAction::RevealInFinder(p) => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = std::process::Command::new("open").arg("-R").arg(p).spawn();
+                    }
+                }
+                TreeAction::OpenVaultPicker => self.pick_vault_dialog(),
+                TreeAction::OpenMacrosEditor => {
+                    self.macros_draft = self.vault_macros_raw.clone();
+                    self.show_macros_modal = true;
+                }
+            }
+        }
+    }
+
+    fn sync_pdf_positions_into_config(&mut self) {
+        for tab in &self.tabs {
+            if let TabContent::Pdf { viewer } = &tab.content {
+                self.config
+                    .pdf_positions
+                    .insert(tab.path.clone(), viewer.reading_state());
+            }
+        }
+    }
+
+    fn save_config(&mut self) {
+        self.sync_pdf_positions_into_config();
+        self.config.open_tabs = self.tabs.iter().map(|t| t.path.clone()).collect();
+        self.config.active_tab = self.tabs.get(self.active_tab_idx).map(|t| t.path.clone());
+        self.config.save();
+    }
+
+    fn render_activity_rail(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette.clone();
+        ui.vertical_centered(|ui| {
+            ui.add_space(10.0);
+
+            // Geometric Obsidian crystal emblem
+            let (logo_rect, logo_resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+            let c = logo_rect.center();
+            let crystal = vec![
+                Pos2::new(c.x, c.y - 10.5),
+                Pos2::new(c.x + 8.5, c.y - 2.0),
+                Pos2::new(c.x + 5.0, c.y + 10.0),
+                Pos2::new(c.x - 5.5, c.y + 10.0),
+                Pos2::new(c.x - 8.5, c.y - 1.0),
+            ];
+            ui.painter()
+                .add(egui::Shape::convex_polygon(crystal, palette.accent_soft, Stroke::new(1.3, palette.accent)));
+            ui.painter().line_segment(
+                [Pos2::new(c.x, c.y - 10.5), Pos2::new(c.x - 1.0, c.y + 10.0)],
+                Stroke::new(1.0, palette.accent.gamma_multiply(0.55)),
+            );
+            if logo_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if logo_resp.on_hover_text("Obsidian-RS · 快速命令 (Cmd+P)").clicked() {
+                self.open_quick_switcher();
+            }
+
+            ui.add_space(12.0);
+            let sep_rect = Rect::from_min_size(
+                Pos2::new(ui.min_rect().center().x - 10.0, ui.cursor().top()),
+                Vec2::new(20.0, 1.0),
+            );
+            ui.painter().rect_filled(sep_rect, CornerRadius::ZERO, palette.border);
+            ui.add_space(10.0);
+
+            ui.spacing_mut().item_spacing.y = 6.0;
+
+            if icon_button(
+                ui,
+                Icon::Sidebar,
+                32.0,
+                16.0,
+                self.config.sidebar_open && !self.left_panel_search,
+                palette.text_muted,
+                palette.accent,
+                palette.bg_tab_hover,
+                palette.accent_soft,
+                "文件树侧栏 (Cmd+\\)",
+            )
+            .clicked()
+            {
+                if self.config.sidebar_open && self.left_panel_search {
+                    self.left_panel_search = false;
+                } else {
+                    self.config.sidebar_open = !self.config.sidebar_open;
+                    self.left_panel_search = false;
+                }
+                self.save_config();
+            }
+
+            if icon_button(
+                ui,
+                Icon::Search,
+                32.0,
+                15.5,
+                self.config.sidebar_open && self.left_panel_search,
+                palette.text_muted,
+                palette.accent,
+                palette.bg_tab_hover,
+                palette.accent_soft,
+                "全文搜索 (Cmd+Shift+F)",
+            )
+            .clicked()
+            {
+                if self.config.sidebar_open && self.left_panel_search {
+                    self.config.sidebar_open = false;
+                } else {
+                    self.config.sidebar_open = true;
+                    self.left_panel_search = true;
+                    self.fulltext_dirty = true;
+                    self.fulltext_just_opened = true;
+                }
+                self.save_config();
+            }
+
+            if icon_button(
+                ui,
+                Icon::Command,
+                32.0,
+                15.0,
+                self.show_quick_switcher,
+                palette.text_muted,
+                palette.accent,
+                palette.bg_tab_hover,
+                palette.accent_soft,
+                "快速切换与命令面板 (Cmd+P)",
+            )
+            .clicked()
+            {
+                self.open_quick_switcher();
+            }
+
+            if icon_button(
+                ui,
+                Icon::Backlink,
+                32.0,
+                15.0,
+                self.config.outline_open && self.right_panel_backlinks,
+                palette.text_muted,
+                palette.accent,
+                palette.bg_tab_hover,
+                palette.accent_soft,
+                "反向链接 (Backlinks)",
+            )
+            .clicked()
+            {
+                if self.config.outline_open && self.right_panel_backlinks {
+                    self.config.outline_open = false;
+                } else {
+                    self.config.outline_open = true;
+                    self.right_panel_backlinks = true;
+                    self.vault_index.mark_dirty();
+                }
+                self.save_config();
+            }
+
+            if icon_button(
+                ui,
+                Icon::NewNote,
+                32.0,
+                16.0,
+                false,
+                palette.text_muted,
+                palette.accent,
+                palette.bg_tab_hover,
+                palette.accent_soft,
+                "新建笔记 (Cmd+N)",
+            )
+            .clicked()
+            {
+                self.create_new_note_auto();
+            }
+
+            if icon_button(
+                ui,
+                Icon::Vault,
+                32.0,
+                15.5,
+                false,
+                palette.text_muted,
+                palette.accent,
+                palette.bg_tab_hover,
+                palette.accent_soft,
+                "切换仓库文件夹 (Cmd+O)",
+            )
+            .clicked()
+            {
+                self.pick_vault_dialog();
+            }
+
+            // Bottom utility icons
+            ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                ui.add_space(10.0);
+                ui.spacing_mut().item_spacing.y = 6.0;
+
+                let theme_icon = if palette.dark { Icon::Sun } else { Icon::Moon };
+                if icon_button(
+                    ui,
+                    theme_icon,
+                    32.0,
+                    15.5,
+                    false,
+                    palette.text_muted,
+                    palette.accent,
+                    palette.bg_tab_hover,
+                    palette.accent_soft,
+                    "切换深色 / 浅色模式 (Cmd+Shift+L)",
+                )
+                .clicked()
+                {
+                    self.toggle_theme_polarity();
+                }
+
+                if icon_button(
+                    ui,
+                    Icon::FocusZen,
+                    32.0,
+                    15.0,
+                    self.config.zen_mode,
+                    palette.text_muted,
+                    palette.accent,
+                    palette.bg_tab_hover,
+                    palette.accent_soft,
+                    "专注写作模式 (Cmd+Shift+F)",
+                )
+                .clicked()
+                {
+                    self.config.zen_mode = !self.config.zen_mode;
+                    self.save_config();
+                }
+
+                if icon_button(
+                    ui,
+                    Icon::Sigma,
+                    32.0,
+                    15.0,
+                    self.show_macros_modal,
+                    palette.text_muted,
+                    palette.accent,
+                    palette.bg_tab_hover,
+                    palette.accent_soft,
+                    "LaTeX 自定义宏 (.obsidian-rs/macros.tex)",
+                )
+                .clicked()
+                {
+                    self.macros_draft = self.vault_macros_raw.clone();
+                    self.show_macros_modal = true;
+                }
+
+                if icon_button(
+                    ui,
+                    Icon::Outline,
+                    32.0,
+                    15.5,
+                    self.config.outline_open,
+                    palette.text_muted,
+                    palette.accent,
+                    palette.bg_tab_hover,
+                    palette.accent_soft,
+                    "文档大纲与统计 (Cmd+Shift+O)",
+                )
+                .clicked()
+                {
+                    self.config.outline_open = !self.config.outline_open;
+                    self.save_config();
+                }
+            });
+        });
+    }
+
+    fn render_tab_bar(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette.clone();
+        let tab_h = 40.0;
+        let frame = egui::Frame::new()
+            .fill(palette.bg_tabbar)
+            .inner_margin(Margin::symmetric(10, 0));
+
+        frame.show(ui, |ui| {
+            ui.set_height(tab_h);
+            ui.horizontal_centered(|ui| {
+                if self.config.zen_mode {
+                    let exit_btn = egui::Button::new(
+                        RichText::new("退出专注")
+                            .size(11.5)
+                            .color(palette.accent),
+                    )
+                    .fill(palette.accent_soft)
+                    .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.4)))
+                    .corner_radius(CornerRadius::same(6));
+                    if ui
+                        .add(exit_btn)
+                        .on_hover_text("退出专注模式 (Cmd+Shift+F)")
+                        .clicked()
+                    {
+                        self.config.zen_mode = false;
+                        self.save_config();
+                    }
+                    ui.add_space(6.0);
+                }
+
+                // Scrollable tabs strip
+                let mut switch_to = None;
+                let mut close_idx = None;
+                let right_controls_w = 224.0;
+                let tabs_avail = (ui.available_width() - right_controls_w).max(120.0);
+
+                egui::ScrollArea::horizontal()
+                    .id_salt("tabs_scroll")
+                    .max_width(tabs_avail)
+                    .show(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for (i, tab) in self.tabs.iter().enumerate() {
+                                let is_active = i == self.active_tab_idx;
+                                let is_dirty = tab.is_dirty();
+                                let is_pdf = tab.is_pdf();
+
+                                let text_galley = ui.painter().layout_no_wrap(
+                                    tab.title.clone(),
+                                    FontId::proportional(12.5),
+                                    palette.text_primary,
+                                );
+                                let tab_w = (text_galley.size().x + 52.0).clamp(96.0, 224.0);
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(tab_w, 30.0),
+                                    Sense::click(),
+                                );
+
+                                let bg = if is_active {
+                                    palette.bg_tab_active
+                                } else if resp.hovered() {
+                                    palette.bg_tab_hover
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                ui.painter()
+                                    .rect_filled(rect, CornerRadius::same(8), bg);
+
+                                if is_active {
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        CornerRadius::same(7),
+                                        Stroke::new(1.0, palette.border),
+                                        StrokeKind::Inside,
+                                    );
+                                }
+
+                                // Tiny file icon
+                                let ficon = Rect::from_center_size(
+                                    Pos2::new(rect.left() + 14.0, rect.center().y),
+                                    Vec2::splat(11.5),
+                                );
+                                paint_icon(
+                                    ui.painter(),
+                                    ficon,
+                                    if is_pdf { Icon::Pdf } else { Icon::File },
+                                    if is_active {
+                                        palette.text_secondary
+                                    } else {
+                                        palette.text_muted
+                                    },
+                                );
+
+                                // Title text clipped nicely before close button
+                                let title_clip = Rect::from_min_max(
+                                    Pos2::new(rect.left() + 24.0, rect.top()),
+                                    Pos2::new(rect.right() - 24.0, rect.bottom()),
+                                );
+                                ui.painter().with_clip_rect(title_clip).text(
+                                    Pos2::new(rect.left() + 24.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    &tab.title,
+                                    FontId::proportional(12.5),
+                                    if is_active {
+                                        palette.heading
+                                    } else {
+                                        palette.text_secondary
+                                    },
+                                );
+
+                                // Close / dirty indicator on right
+                                let close_rect = Rect::from_center_size(
+                                    Pos2::new(rect.right() - 13.0, rect.center().y),
+                                    Vec2::splat(16.0),
+                                );
+                                let close_hover = ui
+                                    .input(|inp| inp.pointer.hover_pos())
+                                    .is_some_and(|p| close_rect.contains(p));
+                                let tab_hover = resp.hovered() || close_hover;
+
+                                if is_dirty && !tab_hover {
+                                    ui.painter().circle_filled(
+                                        close_rect.center(),
+                                        3.2,
+                                        palette.warning,
+                                    );
+                                } else if tab_hover || is_active {
+                                    if close_hover {
+                                        ui.painter().rect_filled(
+                                            close_rect,
+                                            CornerRadius::same(4),
+                                            palette.border_strong,
+                                        );
+                                    }
+                                    paint_icon(
+                                        ui.painter(),
+                                        Rect::from_center_size(close_rect.center(), Vec2::splat(10.0)),
+                                        Icon::Close,
+                                        if close_hover {
+                                            palette.heading
+                                        } else {
+                                            palette.text_muted
+                                        },
+                                    );
+                                }
+
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.middle_clicked() {
+                                    close_idx = Some(i);
+                                } else if resp.clicked() {
+                                    if close_hover {
+                                        close_idx = Some(i);
+                                    } else {
+                                        switch_to = Some(i);
+                                    }
+                                }
+                            }
+
+                            if icon_button(
+                                ui,
+                                Icon::Plus,
+                                26.0,
+                                13.0,
+                                false,
+                                palette.text_muted,
+                                palette.accent,
+                                palette.bg_tab_hover,
+                                palette.accent_soft,
+                                "新建笔记 (Cmd+N)",
+                            )
+                            .clicked()
+                            {
+                                self.create_new_note_auto();
+                            }
+                        });
+                    });
+
+                if let Some(i) = switch_to {
+                    self.active_tab_idx = i;
+                    self.focus_active_editor();
+                    self.save_config();
+                }
+                if let Some(i) = close_idx {
+                    self.close_tab(i, false);
+                }
+
+                // Right toolbar controls
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    if icon_button(
+                        ui,
+                        Icon::Outline,
+                        28.0,
+                        14.5,
+                        self.config.outline_open && !self.config.zen_mode,
+                        palette.text_muted,
+                        palette.accent,
+                        palette.bg_tab_hover,
+                        palette.accent_soft,
+                        "切换大纲面板 (Cmd+Shift+O)",
+                    )
+                    .clicked()
+                    {
+                        if self.config.zen_mode {
+                            self.config.zen_mode = false;
+                            self.config.outline_open = true;
+                        } else {
+                            self.config.outline_open = !self.config.outline_open;
+                        }
+                        self.save_config();
+                    }
+
+                    if icon_button(
+                        ui,
+                        Icon::Typography,
+                        28.0,
+                        15.0,
+                        self.show_appearance_popover,
+                        palette.text_secondary,
+                        palette.accent,
+                        palette.bg_tab_hover,
+                        palette.accent_soft,
+                        "外观、主题与排版设置",
+                    )
+                    .clicked()
+                    {
+                        self.show_appearance_popover = !self.show_appearance_popover;
+                    }
+
+                    // Segmented Live / Source pill toggle
+                    let seg_w = 114.0;
+                    let seg_h = 26.0;
+                    let (seg_rect, seg_resp) =
+                        ui.allocate_exact_size(Vec2::new(seg_w, seg_h), Sense::click());
+                    ui.painter()
+                        .rect_filled(seg_rect, CornerRadius::same(7), palette.bg_input);
+                    ui.painter().rect_stroke(
+                        seg_rect,
+                        CornerRadius::same(7),
+                        Stroke::new(1.0, palette.border),
+                        StrokeKind::Inside,
+                    );
+
+                    let half_w = (seg_w - 4.0) * 0.5;
+                    let left_pill = Rect::from_min_size(
+                        Pos2::new(seg_rect.left() + 2.0, seg_rect.top() + 2.0),
+                        Vec2::new(half_w, seg_h - 4.0),
+                    );
+                    let right_pill = Rect::from_min_size(
+                        Pos2::new(seg_rect.left() + 2.0 + half_w, seg_rect.top() + 2.0),
+                        Vec2::new(half_w, seg_h - 4.0),
+                    );
+                    let active_pill = if self.config.live_preview {
+                        left_pill
+                    } else {
+                        right_pill
+                    };
+                    ui.painter().rect_filled(
+                        active_pill,
+                        CornerRadius::same(5),
+                        palette.accent_soft,
+                    );
+                    ui.painter().rect_stroke(
+                        active_pill,
+                        CornerRadius::same(5),
+                        Stroke::new(1.0, palette.border_strong),
+                        StrokeKind::Inside,
+                    );
+
+                    let draw_seg = |pill: Rect, icon: Icon, label: &str, active: bool| {
+                        let fg = if active {
+                            palette.heading
+                        } else {
+                            palette.text_muted
+                        };
+                        let ir = Rect::from_center_size(
+                            Pos2::new(pill.left() + 13.0, pill.center().y),
+                            Vec2::splat(11.0),
+                        );
+                        paint_icon(ui.painter(), ir, icon, fg);
+                        ui.painter().text(
+                            Pos2::new(pill.left() + 23.0, pill.center().y),
+                            Align2::LEFT_CENTER,
+                            label,
+                            FontId::proportional(11.0),
+                            fg,
+                        );
+                    };
+                    draw_seg(left_pill, Icon::LiveEye, "预览", self.config.live_preview);
+                    draw_seg(
+                        right_pill,
+                        Icon::CodeSource,
+                        "源码",
+                        !self.config.live_preview,
+                    );
+
+                    if seg_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if seg_resp
+                        .on_hover_text("切换 Live Preview / 纯源码模式 (Cmd+E)")
+                        .clicked()
+                    {
+                        let clicked_live = ui
+                            .input(|i| i.pointer.interact_pos())
+                            .map(|p| p.x < seg_rect.center().x)
+                            .unwrap_or(!self.config.live_preview);
+                        if clicked_live != self.config.live_preview {
+                            self.config.live_preview = clicked_live;
+                            for tab in &mut self.tabs {
+                                tab.reset_layout_cache();
+                            }
+                            self.save_config();
+                        } else {
+                            // Clicking active half still toggles for convenience
+                            self.config.live_preview = !self.config.live_preview;
+                            for tab in &mut self.tabs {
+                                tab.reset_layout_cache();
+                            }
+                            self.save_config();
+                        }
+                        self.focus_active_editor();
+                    }
+                });
+            });
+        });
+
+        let rect = ui.min_rect();
+        ui.painter().line_segment(
+            [rect.left_bottom(), rect.right_bottom()],
+            Stroke::new(1.0, palette.border),
+        );
+    }
+
+    fn render_document_header(
+        &mut self,
+        ui: &mut egui::Ui,
+    ) -> (Option<FormatKind>, bool) {
+        let mut fmt_action = None;
+        let mut save_clicked = false;
+        let palette = self.palette.clone();
+        let Some(tab) = self.tabs.get(self.active_tab_idx) else {
+            return (None, false);
+        };
+
+        let rel_path = self
+            .vault_root
+            .as_ref()
+            .and_then(|r| tab.path.strip_prefix(r).ok())
+            .unwrap_or(&tab.path);
+        let parts: Vec<String> = rel_path
+            .iter()
+            .filter_map(|p| p.to_str())
+            .map(|s| s.strip_suffix(".md").unwrap_or(s).to_string())
+            .collect();
+        let is_dirty = tab.is_dirty();
+
+        let header_w = ui.available_width().max(120.0);
+        let frame = egui::Frame::new()
+            .fill(palette.bg_editor)
+            .inner_margin(Margin::symmetric(20, 6));
+
+        let resp = frame.show(ui, |ui| {
+            ui.set_width((header_w - 40.0).max(80.0));
+            ui.set_height(24.0);
+            ui.set_clip_rect(ui.max_rect());
+            let inner_w = ui.available_width();
+            let fmt_buttons_w = 196.0;
+            let show_fmt = inner_w > 340.0;
+            let left_w = if show_fmt {
+                (inner_w - fmt_buttons_w - 8.0).max(80.0)
+            } else {
+                inner_w
+            };
+
+            ui.horizontal_centered(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, 24.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_clip_rect(ui.max_rect());
+                        // Breadcrumb trail
+                        for (idx, part) in parts.iter().enumerate() {
+                            let is_last = idx + 1 == parts.len();
+                            if idx > 0 {
+                                ui.label(
+                                    RichText::new("›")
+                                        .size(12.0)
+                                        .color(palette.text_muted),
+                                );
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(part)
+                                        .size(12.0)
+                                        .color(if is_last {
+                                            palette.text_secondary
+                                        } else {
+                                            palette.text_muted
+                                        }),
+                                )
+                                .truncate(),
+                            );
+                        }
+
+                        ui.add_space(6.0);
+
+                        // Save status chip
+                        if is_dirty {
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(66.0, 20.0), Sense::click());
+                            ui.painter().rect_filled(
+                                rect,
+                                CornerRadius::same(10),
+                                palette.warning.gamma_multiply(if resp.hovered() { 0.24 } else { 0.14 }),
+                            );
+                            ui.painter().circle_filled(
+                                Pos2::new(rect.left() + 10.0, rect.center().y),
+                                2.8,
+                                palette.warning,
+                            );
+                            ui.painter().text(
+                                Pos2::new(rect.left() + 18.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                "未保存",
+                                FontId::proportional(10.5),
+                                palette.warning,
+                            );
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if resp.on_hover_text("点击立即保存 (Cmd+S)").clicked() {
+                                save_clicked = true;
+                            }
+                        } else {
+                            let (dot_r, _) =
+                                ui.allocate_exact_size(Vec2::new(8.0, 14.0), Sense::hover());
+                            ui.painter().circle_filled(
+                                dot_r.center(),
+                                2.5,
+                                palette.success.gamma_multiply(0.75),
+                            );
+                            ui.label(
+                                RichText::new("已保存")
+                                    .size(10.5)
+                                    .color(palette.text_muted),
+                            );
+                        }
+                    },
+                );
+
+                // Right-aligned subtle quick-format strip (hidden gracefully on very narrow panes)
+                if show_fmt {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        let (exp_r, exp_resp) =
+                            ui.allocate_exact_size(Vec2::new(56.0, 22.0), Sense::click());
+                        ui.painter().rect_filled(
+                            exp_r,
+                            CornerRadius::same(5),
+                            if exp_resp.hovered() {
+                                palette.accent_soft
+                            } else {
+                                palette.bg_input
+                            },
+                        );
+                        ui.painter().rect_stroke(
+                            exp_r,
+                            CornerRadius::same(5),
+                            Stroke::new(
+                                1.0,
+                                if exp_resp.hovered() {
+                                    palette.accent
+                                } else {
+                                    palette.border
+                                },
+                            ),
+                            StrokeKind::Inside,
+                        );
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(
+                                Pos2::new(exp_r.left() + 11.0, exp_r.center().y),
+                                Vec2::splat(11.0),
+                            ),
+                            Icon::ExportPdf,
+                            if exp_resp.hovered() {
+                                palette.accent
+                            } else {
+                                palette.text_secondary
+                            },
+                        );
+                        ui.painter().text(
+                            Pos2::new(exp_r.left() + 21.0, exp_r.center().y),
+                            Align2::LEFT_CENTER,
+                            "PDF",
+                            FontId::proportional(10.5),
+                            if exp_resp.hovered() {
+                                palette.accent
+                            } else {
+                                palette.text_secondary
+                            },
+                        );
+                        if exp_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if exp_resp.on_hover_text("导出为 PDF (Cmd+Shift+E)").clicked() {
+                            self.show_export_pdf_modal = true;
+                        }
+
+                        ui.add_space(4.0);
+                        let buttons: [(&str, &str, FormatKind); 8] = [
+                            ("$$", "插入块级公式", FormatKind::BlockMath),
+                            ("$", "插入行内公式 (Cmd+M)", FormatKind::InlineMath),
+                            ("•", "无序列表", FormatKind::BulletList),
+                            ("“", "引用块", FormatKind::Quote),
+                            ("H", "切换二级标题", FormatKind::Heading),
+                            ("<>", "行内代码 (Cmd+K)", FormatKind::InlineCode),
+                            ("I", "斜体 (Cmd+I)", FormatKind::Italic),
+                            ("B", "加粗 (Cmd+B)", FormatKind::Bold),
+                        ];
+                        for (label, tip, kind) in buttons {
+                            let w = if label.len() > 1 { 26.0 } else { 22.0 };
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
+                            if resp.hovered() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(5),
+                                    palette.bg_tab_hover,
+                                );
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let font = if matches!(
+                                kind,
+                                FormatKind::InlineCode
+                                    | FormatKind::InlineMath
+                                    | FormatKind::BlockMath
+                            ) {
+                                FontId::monospace(11.0)
+                            } else {
+                                FontId::proportional(11.5)
+                            };
+                            ui.painter().text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                label,
+                                font,
+                                if resp.hovered() {
+                                    palette.accent
+                                } else {
+                                    palette.text_muted
+                                },
+                            );
+                            if resp.on_hover_text(tip).clicked() {
+                                fmt_action = Some(kind);
+                            }
+                        }
+                    });
+                }
+            });
+        });
+
+        let rect = resp.response.rect;
+        ui.painter().line_segment(
+            [rect.left_bottom(), rect.right_bottom()],
+            Stroke::new(1.0, palette.border_subtle),
+        );
+
+        (fmt_action, save_clicked)
+    }
+
+    fn render_outline_panel(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette.clone();
+        let Some(tab) = self.tabs.get(self.active_tab_idx) else {
+            ui.vertical_centered(|ui| {
+                ui.add_space(32.0);
+                ui.label(
+                    RichText::new("打开笔记后显示大纲")
+                        .size(12.0)
+                        .color(palette.text_muted),
+                );
+            });
+            return;
+        };
+
+        // PDF reading navigation & native TOC bookmarks panel when a PDF tab is active
+        if let TabContent::Pdf { viewer } = &tab.content {
+            let total_pages = viewer.page_count();
+            let cur_page = viewer.current_page;
+            let cur_frac = viewer.current_page_frac;
+            let zoom_pct = viewer.effective_zoom_pct();
+            let fit_mode = viewer.fit_width;
+            let title = tab.title.clone();
+            let outlines = viewer.outlines.clone();
+            let has_outlines = !outlines.is_empty();
+            let show_toc = has_outlines && !self.pdf_outline_show_pages;
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if show_toc { "PDF 目录" } else { "PDF 页码" })
+                        .size(11.5)
+                        .strong()
+                        .color(palette.text_secondary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if has_outlines {
+                        let toggle_label = if show_toc { "页码" } else { "目录" };
+                        let btn = egui::Button::new(
+                            RichText::new(toggle_label)
+                                .size(10.0)
+                                .color(palette.text_secondary),
+                        )
+                        .fill(palette.bg_input)
+                        .stroke(Stroke::new(1.0, palette.border))
+                        .corner_radius(CornerRadius::same(5))
+                        .min_size(Vec2::new(34.0, 18.0));
+                        if ui
+                            .add(btn)
+                            .on_hover_text("切换 PDF 目录书签 / 页码列表")
+                            .clicked()
+                        {
+                            self.pdf_outline_show_pages = !self.pdf_outline_show_pages;
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(format!("{total_pages} 页"))
+                                .size(10.5)
+                                .color(palette.text_muted),
+                        );
+                    }
+                });
+            });
+            ui.add_space(8.0);
+
+            let mut jump_dest: Option<crate::pdf_viewer::PdfDest> = None;
+            let stats_reserved_h = 132.0;
+            let scroll_h = (ui.available_height() - stats_reserved_h).max(40.0);
+
+            if show_toc {
+                // Find the active bookmark matching current (page, page_frac)
+                let cur_pos = cur_page as f32 + cur_frac + 0.05;
+                let active_bm_idx = outlines.iter().rposition(|item| {
+                    item.dest
+                        .is_some_and(|d| (d.page_idx as f32 + d.y_frac) <= cur_pos)
+                });
+
+                egui::ScrollArea::vertical()
+                    .id_salt("pdf_toc_scroll")
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for (idx, item) in outlines.iter().enumerate() {
+                            let is_active = active_bm_idx == Some(idx);
+                            let indent = (item.level.min(5) as f32) * 11.0;
+                            let w = ui.available_width();
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(w, 25.0), Sense::click());
+
+                            if is_active {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(6),
+                                    palette.accent_soft,
+                                );
+                            } else if resp.hovered() && item.dest.is_some() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(6),
+                                    palette.bg_tab_hover,
+                                );
+                            }
+
+                            let page_label = item
+                                .dest
+                                .map(|d| format!("{}", d.page_idx + 1))
+                                .unwrap_or_default();
+                            let page_w = if page_label.is_empty() { 4.0 } else { 28.0 };
+                            let tx = rect.left() + 8.0 + indent;
+                            let clip = Rect::from_min_max(
+                                Pos2::new(tx, rect.top()),
+                                Pos2::new((rect.right() - page_w).max(tx + 12.0), rect.bottom()),
+                            );
+                            ui.painter().with_clip_rect(clip).text(
+                                Pos2::new(tx, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                &item.title,
+                                FontId::proportional(if item.level == 0 { 12.0 } else { 11.5 }),
+                                if is_active {
+                                    palette.heading
+                                } else if item.level == 0 {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_secondary
+                                },
+                            );
+                            if !page_label.is_empty() {
+                                ui.painter().text(
+                                    Pos2::new(rect.right() - 6.0, rect.center().y),
+                                    Align2::RIGHT_CENTER,
+                                    page_label,
+                                    FontId::monospace(10.0),
+                                    palette.text_muted,
+                                );
+                            }
+                            if resp.hovered() && item.dest.is_some() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                if let Some(d) = item.dest {
+                                    jump_dest = Some(d);
+                                }
+                            }
+                        }
+                    });
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("pdf_pages_scroll")
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        if total_pages == 0 {
+                            ui.add_space(16.0);
+                            ui.label(
+                                RichText::new("无可用页面")
+                                    .size(12.0)
+                                    .color(palette.text_muted),
+                            );
+                        } else {
+                            for p in 0..total_pages {
+                                let is_cur = p == cur_page;
+                                let w = ui.available_width();
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(Vec2::new(w, 25.0), Sense::click());
+                                if is_cur {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(6),
+                                        palette.accent_soft,
+                                    );
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(6),
+                                        palette.bg_tab_hover,
+                                    );
+                                }
+                                ui.painter().text(
+                                    Pos2::new(rect.left() + 10.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    format!("第 {} 页", p + 1),
+                                    FontId::proportional(12.0),
+                                    if is_cur {
+                                        palette.heading
+                                    } else {
+                                        palette.text_secondary
+                                    },
+                                );
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    jump_dest = Some(crate::pdf_viewer::PdfDest {
+                                        page_idx: p,
+                                        y_frac: 0.0,
+                                    });
+                                }
+                            }
+                        }
+                    });
+            }
+
+            if let Some(dest) = jump_dest {
+                if let Some(TabContent::Pdf { viewer }) =
+                    self.tabs.get_mut(self.active_tab_idx).map(|t| &mut t.content)
+                {
+                    viewer.jump_to_dest(dest, true);
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                let stats_frame = egui::Frame::new()
+                    .fill(palette.bg_elevated)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::symmetric(11, 9));
+                stats_frame.show(ui, |ui| {
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("阅读信息")
+                                .size(10.5)
+                                .strong()
+                                .color(palette.text_muted),
+                        );
+                        ui.add_space(6.0);
+                        egui::Grid::new("pdf_stats_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 5.0])
+                            .show(ui, |ui| {
+                                let stat = |ui: &mut egui::Ui, k: &str, v: String| {
+                                    ui.label(RichText::new(k).size(11.0).color(palette.text_muted));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(v)
+                                                .size(11.5)
+                                                .strong()
+                                                .color(palette.text_primary),
+                                        )
+                                        .truncate(),
+                                    );
+                                };
+                                stat(ui, "文档", title);
+                                ui.end_row();
+                                stat(
+                                    ui,
+                                    "进度",
+                                    format!("{} / {} 页", (cur_page + 1).min(total_pages), total_pages),
+                                );
+                                ui.end_row();
+                                stat(
+                                    ui,
+                                    "缩放",
+                                    if fit_mode {
+                                        format!("{zoom_pct}% (适宽)")
+                                    } else {
+                                        format!("{zoom_pct}%")
+                                    },
+                                );
+                                ui.end_row();
+                                stat(ui, "记忆", "已开启".to_string());
+                                ui.end_row();
+                            });
+                    });
+                });
+            });
+            return;
+        }
+
+        let TabContent::Markdown { doc, .. } = &tab.content else {
+            return;
+        };
+
+        struct HeadingItem {
+            level: u8,
+            title: String,
+            byte_start: usize,
+        }
+
+        let mut headings = Vec::new();
+        let mut math_blocks = 0usize;
+        let mut inline_maths = 0usize;
+        let mut paragraphs = 0usize;
+
+        for b in &doc.blocks {
+            match &b.kind {
+                BlockKind::Heading { level, marker_len } => {
+                    let raw = doc.slice_string(b.byte_start, b.byte_end);
+                    let title = raw
+                        .get(*marker_len..)
+                        .unwrap_or(&raw)
+                        .trim()
+                        .to_string();
+                    if !title.is_empty() {
+                        headings.push(HeadingItem {
+                            level: *level,
+                            title,
+                            byte_start: b.byte_start,
+                        });
+                    }
+                }
+                BlockKind::MathBlock { .. } => math_blocks += 1,
+                BlockKind::Empty => {}
+                _ => paragraphs += 1,
+            }
+            for s in &b.inlines {
+                if matches!(s.kind, InlineSpanKind::Math { .. }) {
+                    inline_maths += 1;
+                }
+            }
+        }
+
+        let cursor_byte = doc.cursor_byte;
+        let active_heading_idx = headings
+            .iter()
+            .rposition(|h| h.byte_start <= cursor_byte);
+        let total_chars = doc.len_chars();
+        let total_formulas = math_blocks + inline_maths;
+        let read_mins = ((total_chars as f32) / 360.0).ceil().max(1.0) as usize;
+
+        // Header with tab switcher: 大纲 | 反链 (N)
+        let active_path_opt = self.tabs.get(self.active_tab_idx).map(|t| t.path.clone());
+        let open_bufs: Vec<(PathBuf, String)> = self
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.content {
+                TabContent::Markdown { doc, .. } if doc.is_dirty() => {
+                    Some((t.path.clone(), doc.full_text()))
+                }
+                _ => None,
+            })
+            .collect();
+        let (linked_backlinks, unlinked_mentions) = if let Some(ref ap) = active_path_opt {
+            self.vault_index.backlinks_for(ap, &open_bufs)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let backlink_count = linked_backlinks.len();
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let seg = |ui: &mut egui::Ui, label: &str, active: bool| -> bool {
+                let tw = (label.chars().count() as f32 * 10.5 + 16.0).max(52.0);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw, 24.0), Sense::click());
+                if active {
+                    ui.painter().rect_filled(rect, CornerRadius::same(6), palette.accent_soft);
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(rect, CornerRadius::same(6), palette.bg_tab_hover);
+                }
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::proportional(11.5),
+                    if active { palette.accent } else { palette.text_secondary },
+                );
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                resp.clicked()
+            };
+            if seg(ui, "大纲", !self.right_panel_backlinks) {
+                self.right_panel_backlinks = false;
+            }
+            let bl_label = if backlink_count > 0 {
+                format!("反链 {backlink_count}")
+            } else {
+                "反链".to_string()
+            };
+            if seg(ui, &bl_label, self.right_panel_backlinks) {
+                self.right_panel_backlinks = true;
+                self.vault_index.mark_dirty();
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !self.right_panel_backlinks {
+                    ui.label(
+                        RichText::new(format!("{}", headings.len()))
+                            .size(10.5)
+                            .color(palette.text_muted),
+                    );
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        if self.right_panel_backlinks {
+            let scroll_h = (ui.available_height() - 16.0).max(60.0);
+            let mut open_hit: Option<(PathBuf, usize, Option<String>)> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("backlinks_scroll")
+                .max_height(scroll_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    if linked_backlinks.is_empty() {
+                        ui.add_space(16.0);
+                        ui.label(
+                            RichText::new("暂无其他笔记引用当前文档\n使用 [[标题]] 建立双向链接")
+                                .size(11.5)
+                                .color(palette.text_muted),
+                        );
+                    } else {
+                        for bl in &linked_backlinks {
+                            let fr = egui::Frame::new()
+                                .fill(palette.bg_elevated)
+                                .stroke(Stroke::new(1.0, palette.border))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::symmetric(9, 7));
+                            let inner = fr.show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&bl.source_title)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(palette.link),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("L{}", bl.line_num))
+                                                .size(10.0)
+                                                .color(palette.text_muted),
+                                        );
+                                        if bl.is_embed {
+                                            ui.label(
+                                                RichText::new("嵌入")
+                                                    .size(9.5)
+                                                    .color(palette.warning),
+                                            );
+                                        }
+                                    });
+                                });
+                                if let Some(ref frag) = bl.fragment {
+                                    ui.label(
+                                        RichText::new(format!("#{frag}"))
+                                            .size(10.0)
+                                            .color(palette.accent),
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new(&bl.snippet)
+                                        .size(11.0)
+                                        .color(palette.text_secondary),
+                                );
+                            });
+                            let resp = inner.response.interact(Sense::click());
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                open_hit = Some((bl.source_path.clone(), bl.byte_start, bl.fragment.clone()));
+                            }
+                        }
+                    }
+
+                    if !unlinked_mentions.is_empty() {
+                        ui.add_space(10.0);
+                        let toggle_lbl = if self.show_unlinked_mentions {
+                            format!("▾ 未链接提及 ({})", unlinked_mentions.len())
+                        } else {
+                            format!("▸ 未链接提及 ({})", unlinked_mentions.len())
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(toggle_lbl)
+                                        .size(11.0)
+                                        .color(palette.text_muted),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            self.show_unlinked_mentions = !self.show_unlinked_mentions;
+                        }
+                        if self.show_unlinked_mentions {
+                            for m in &unlinked_mentions {
+                                let fr = egui::Frame::new()
+                                    .fill(palette.bg_input)
+                                    .stroke(Stroke::new(1.0, palette.border_subtle))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(8, 6));
+                                let inner = fr.show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&m.source_title)
+                                                .size(11.5)
+                                                .color(palette.text_secondary),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(
+                                                RichText::new(format!("L{}", m.line_num))
+                                                    .size(9.5)
+                                                    .color(palette.text_muted),
+                                            );
+                                        });
+                                    });
+                                    ui.label(
+                                        RichText::new(&m.snippet)
+                                            .size(10.5)
+                                            .color(palette.text_muted),
+                                    );
+                                });
+                                let resp = inner.response.interact(Sense::click());
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    open_hit = Some((m.source_path.clone(), m.byte_start, None));
+                                }
+                            }
+                        }
+                    }
+                });
+
+            if let Some((path, byte_pos, _frag)) = open_hit {
+                self.open_file(path);
+                if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                    if let TabContent::Markdown { doc, editor, .. } = &mut tab.content {
+                        editor.jump_to_byte(doc, byte_pos);
+                    }
+                }
+            }
+            return;
+        }
+
+        let mut jump_target: Option<usize> = None;
+        let stats_reserved_h = 132.0;
+        let scroll_h = (ui.available_height() - stats_reserved_h).max(40.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("outline_scroll")
+            .max_height(scroll_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if headings.is_empty() {
+                    ui.add_space(16.0);
+                    ui.label(
+                        RichText::new("当前笔记暂无标题\n使用 # 添加章节")
+                            .size(12.0)
+                            .color(palette.text_muted),
+                    );
+                } else {
+                    for (idx, h) in headings.iter().enumerate() {
+                        let is_active = active_heading_idx == Some(idx);
+                        let indent = (h.level.saturating_sub(1) as f32) * 11.0;
+                        let w = ui.available_width();
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(w, 25.0), Sense::click());
+
+                        if is_active {
+                            ui.painter().rect_filled(
+                                rect,
+                                CornerRadius::same(6),
+                                palette.accent_soft,
+                            );
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(
+                                rect,
+                                CornerRadius::same(6),
+                                palette.bg_tab_hover,
+                            );
+                        }
+
+                        let tx = rect.left() + 10.0 + indent;
+                        let clip = Rect::from_min_max(
+                            Pos2::new(tx, rect.top()),
+                            Pos2::new(rect.right() - 6.0, rect.bottom()),
+                        );
+                        ui.painter().with_clip_rect(clip).text(
+                            Pos2::new(tx, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            &h.title,
+                            FontId::proportional(if h.level == 1 { 12.5 } else { 12.0 }),
+                            if is_active {
+                                palette.heading
+                            } else if h.level == 1 {
+                                palette.text_primary
+                            } else {
+                                palette.text_secondary
+                            },
+                        );
+
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button(format!("复制锚点 [[#{}]]", h.title)).clicked() {
+                                ui.ctx().copy_text(format!("[[#{}]]", h.title));
+                                ui.close();
+                            }
+                        });
+                        if resp.clicked() {
+                            jump_target = Some(h.byte_start);
+                        }
+                    }
+                }
+            });
+
+        if let Some(pos) = jump_target {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                if let TabContent::Markdown { doc, editor, .. } = &mut tab.content {
+                    editor.jump_to_byte(doc, pos);
+                }
+            }
+        }
+
+        // Bottom document statistics card (explicitly top-down inside to prevent overlap)
+        ui.add_space(8.0);
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            let stats_frame = egui::Frame::new()
+                .fill(palette.bg_elevated)
+                .stroke(Stroke::new(1.0, palette.border))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::symmetric(11, 9));
+
+            stats_frame.show(ui, |ui| {
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("文档统计")
+                            .size(10.5)
+                            .strong()
+                            .color(palette.text_muted),
+                    );
+                    ui.add_space(6.0);
+                    egui::Grid::new("doc_stats_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 5.0])
+                        .show(ui, |ui| {
+                            let stat = |ui: &mut egui::Ui, k: &str, v: String| {
+                                ui.label(RichText::new(k).size(11.0).color(palette.text_muted));
+                                ui.label(
+                                    RichText::new(v)
+                                        .size(11.5)
+                                        .strong()
+                                        .color(palette.text_primary),
+                                );
+                            };
+                            stat(ui, "字符", format!("{total_chars}"));
+                            ui.end_row();
+                            stat(ui, "公式", format!("{total_formulas}"));
+                            ui.end_row();
+                            stat(ui, "段落", format!("{paragraphs}"));
+                            ui.end_row();
+                            stat(ui, "阅读", format!("约 {read_mins} 分钟"));
+                            ui.end_row();
+                        });
+                });
+            });
+        });
+    }
+
+    fn render_status_bar(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette.clone();
+        let frame = egui::Frame::new()
+            .fill(palette.bg_sidebar)
+            .inner_margin(Margin::symmetric(14, 3));
+
+        frame.show(ui, |ui| {
+            ui.set_height(24.0);
+            ui.horizontal_centered(|ui| {
+                if let Some(tab) = self.tabs.get(self.active_tab_idx) {
+                    match &tab.content {
+                        TabContent::Markdown { doc, .. } => {
+                            let (line, col) = doc.line_col(doc.cursor_byte);
+                            let chars = doc.len_chars();
+                            let formulas: usize = doc
+                                .blocks
+                                .iter()
+                                .map(|b| {
+                                    usize::from(matches!(b.kind, BlockKind::MathBlock { .. }))
+                                        + b.inlines
+                                            .iter()
+                                            .filter(|s| {
+                                                matches!(s.kind, InlineSpanKind::Math { .. })
+                                            })
+                                            .count()
+                                })
+                                .sum();
+
+                            ui.label(
+                                RichText::new(format!("行 {line}, 列 {col}"))
+                                    .size(11.0)
+                                    .color(palette.text_secondary),
+                            );
+                            ui.label(RichText::new("·").size(11.0).color(palette.text_muted));
+                            ui.label(
+                                RichText::new(format!("{chars} 字符"))
+                                    .size(11.0)
+                                    .color(palette.text_muted),
+                            );
+                            ui.label(RichText::new("·").size(11.0).color(palette.text_muted));
+                            ui.label(
+                                RichText::new(format!("{formulas} 公式"))
+                                    .size(11.0)
+                                    .color(palette.text_muted),
+                            );
+                        }
+                        TabContent::Pdf { viewer } => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "PDF · 第 {} / {} 页",
+                                    viewer.current_page_1based(),
+                                    viewer.page_count()
+                                ))
+                                .size(11.0)
+                                .color(palette.text_secondary),
+                            );
+                            ui.label(RichText::new("·").size(11.0).color(palette.text_muted));
+                            ui.label(
+                                RichText::new(format!("{}%", viewer.effective_zoom_pct()))
+                                    .size(11.0)
+                                    .color(palette.text_muted),
+                            );
+                            ui.label(RichText::new("·").size(11.0).color(palette.text_muted));
+                            ui.label(
+                                RichText::new("自动记忆阅读位置")
+                                    .size(11.0)
+                                    .color(palette.text_muted),
+                            );
+                        }
+                    }
+                }
+
+                if let Some((_, ts)) = &self.status_toast {
+                    if ts.elapsed().as_secs_f32() > 3.2 {
+                        self.status_toast = None;
+                    }
+                }
+                if let Some((msg, _)) = &self.status_toast {
+                    ui.add_space(10.0);
+                    egui::Frame::new()
+                        .fill(palette.accent_soft)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(8, 1))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(msg).size(11.0).color(palette.accent));
+                        });
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+
+                    let macro_count = self.vault_macros.len();
+                    let cache_len = self.math_renderer.cache_len();
+                    let render_ms = self.math_renderer.last_render_ms;
+                    let (parse_ms, reparsed, total_blocks) = self
+                        .tabs
+                        .get(self.active_tab_idx)
+                        .and_then(|t| match &t.content {
+                            TabContent::Markdown { doc, .. } => {
+                                Some((doc.last_parse_ms, doc.last_reparsed_blocks, doc.blocks.len()))
+                            }
+                            TabContent::Pdf { .. } => None,
+                        })
+                        .unwrap_or((0.0, 0, 0));
+
+                    let perf_tip = format!(
+                        "增量解析: {parse_ms:.2} ms ({reparsed}/{total_blocks} 块)\n公式渲染: {render_ms:.2} ms (GPU 缓存 {cache_len})\n冷启动: {:.0} ms",
+                        self.startup_ms
+                    );
+                    ui.label(
+                        RichText::new(format!("{parse_ms:.1}ms"))
+                            .size(10.5)
+                            .color(palette.text_muted),
+                    )
+                    .on_hover_text(perf_tip);
+
+                    let macro_resp = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(format!("∑ 宏 {macro_count}"))
+                                    .size(11.0)
+                                    .color(palette.text_secondary),
+                            )
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_text("编辑仓库自定义 LaTeX 宏");
+                    if macro_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if macro_resp.clicked() {
+                        self.macros_draft = self.vault_macros_raw.clone();
+                        self.show_macros_modal = true;
+                    }
+
+                    ui.label(
+                        RichText::new(self.palette.id.display_name())
+                            .size(10.5)
+                            .color(palette.text_muted),
+                    );
+                });
+            });
+        });
+    }
+
+    fn render_appearance_popover(&mut self, ctx: &egui::Context) {
+        if !self.show_appearance_popover {
+            return;
+        }
+        let palette = self.palette.clone();
+        let mut close = false;
+
+        let font_rows = self.available_fonts.len().div_ceil(2);
+        let font_area_h = (font_rows as f32 * 38.0).min(186.0);
+        let popover_h = 248.0 + font_area_h;
+
+        egui::Window::new("appearance_popover")
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 46.0))
+            .fixed_size(Vec2::new(280.0, popover_h))
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.bg_elevated)
+                    .stroke(Stroke::new(1.0, palette.border_strong))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(14))
+                    .shadow(palette.popup_shadow()),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("外观与排版")
+                            .size(13.0)
+                            .strong()
+                            .color(palette.heading),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(
+                            ui,
+                            Icon::Close,
+                            22.0,
+                            11.0,
+                            false,
+                            palette.text_muted,
+                            palette.heading,
+                            palette.bg_tab_hover,
+                            palette.accent_soft,
+                            "关闭",
+                        )
+                        .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("主题配色")
+                        .size(11.0)
+                        .color(palette.text_muted),
+                );
+                ui.add_space(5.0);
+
+                // 2x2 Theme swatch grid
+                let mut selected_theme = None;
+                egui::Grid::new("theme_swatch_grid")
+                    .num_columns(2)
+                    .spacing([8.0, 8.0])
+                    .show(ui, |ui| {
+                        for (idx, tid) in ThemeId::ALL.iter().enumerate() {
+                            let is_cur = self.palette.id == *tid;
+                            let (bg_sw, acc_sw) = tid.swatch_colors();
+                            let (rect, resp) = ui.allocate_exact_size(
+                                Vec2::new(116.0, 32.0),
+                                Sense::click(),
+                            );
+                            ui.painter().rect_filled(
+                                rect,
+                                CornerRadius::same(8),
+                                if is_cur {
+                                    palette.accent_soft
+                                } else if resp.hovered() {
+                                    palette.bg_tab_hover
+                                } else {
+                                    palette.bg_input
+                                },
+                            );
+                            ui.painter().rect_stroke(
+                                rect,
+                                CornerRadius::same(8),
+                                Stroke::new(
+                                    if is_cur { 1.4 } else { 1.0 },
+                                    if is_cur {
+                                        palette.accent
+                                    } else {
+                                        palette.border
+                                    },
+                                ),
+                                StrokeKind::Inside,
+                            );
+
+                            // Dual color swatch circle
+                            let sc = Pos2::new(rect.left() + 16.0, rect.center().y);
+                            ui.painter().circle_filled(sc, 7.5, bg_sw);
+                            ui.painter().circle_stroke(
+                                sc,
+                                7.5,
+                                Stroke::new(1.0, palette.border_strong),
+                            );
+                            ui.painter().circle_filled(
+                                Pos2::new(sc.x + 3.0, sc.y + 2.5),
+                                3.8,
+                                acc_sw,
+                            );
+
+                            ui.painter().text(
+                                Pos2::new(rect.left() + 30.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                tid.display_name(),
+                                FontId::proportional(11.5),
+                                if is_cur {
+                                    palette.heading
+                                } else {
+                                    palette.text_secondary
+                                },
+                            );
+
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                selected_theme = Some(*tid);
+                            }
+                            if idx % 2 == 1 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+
+                if let Some(tid) = selected_theme {
+                    self.set_theme(tid);
+                }
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("正文字体")
+                            .size(11.0)
+                            .color(palette.text_muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{} 种本机可用", self.available_fonts.len()))
+                                .size(10.0)
+                                .color(palette.text_muted),
+                        );
+                    });
+                });
+                ui.add_space(5.0);
+
+                let mut selected_font: Option<String> = None;
+                let fonts_snapshot = self.available_fonts.clone();
+                let cur_font_id = self.config.font_family.clone();
+                egui::ScrollArea::vertical()
+                    .id_salt("font_picker_scroll")
+                    .max_height(font_area_h)
+                    .show(ui, |ui| {
+                        egui::Grid::new("font_swatch_grid")
+                            .num_columns(2)
+                            .spacing([8.0, 6.0])
+                            .show(ui, |ui| {
+                                for (idx, preset) in fonts_snapshot.iter().enumerate() {
+                                    let is_cur = cur_font_id == preset.id;
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(120.0, 32.0),
+                                        Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(7),
+                                        if is_cur {
+                                            palette.accent_soft
+                                        } else if resp.hovered() {
+                                            palette.bg_tab_hover
+                                        } else {
+                                            palette.bg_input
+                                        },
+                                    );
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        CornerRadius::same(7),
+                                        Stroke::new(
+                                            if is_cur { 1.3 } else { 1.0 },
+                                            if is_cur {
+                                                palette.accent
+                                            } else {
+                                                palette.border
+                                            },
+                                        ),
+                                        StrokeKind::Inside,
+                                    );
+
+                                    let clip = Rect::from_min_max(
+                                        Pos2::new(rect.left() + 8.0, rect.top()),
+                                        Pos2::new(rect.right() - 6.0, rect.bottom()),
+                                    );
+                                    ui.painter().with_clip_rect(clip).text(
+                                        Pos2::new(rect.left() + 9.0, rect.top() + 11.5),
+                                        Align2::LEFT_CENTER,
+                                        &preset.display_name,
+                                        FontId::proportional(11.5),
+                                        if is_cur {
+                                            palette.heading
+                                        } else {
+                                            palette.text_primary
+                                        },
+                                    );
+                                    ui.painter().with_clip_rect(clip).text(
+                                        Pos2::new(rect.left() + 9.0, rect.bottom() - 8.5),
+                                        Align2::LEFT_CENTER,
+                                        preset.category,
+                                        FontId::proportional(9.5),
+                                        palette.text_muted,
+                                    );
+
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if resp.clicked() {
+                                        selected_font = Some(preset.id.clone());
+                                    }
+                                    if idx % 2 == 1 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                    });
+
+                if let Some(fid) = selected_font {
+                    self.set_font_family(&fid);
+                }
+
+                ui.add_space(10.0);
+
+                // Font size stepper
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("正文字号").size(11.5).color(palette.text_secondary));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("A+").size(11.5))
+                                    .min_size(Vec2::new(32.0, 24.0)),
+                            )
+                            .clicked()
+                        {
+                            self.config.font_size = (self.config.font_size + 1.0).min(26.0);
+                            self.save_config();
+                        }
+                        ui.label(
+                            RichText::new(format!("{:.0}px", self.config.font_size))
+                                .size(11.5)
+                                .strong()
+                                .color(palette.text_primary),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("A-").size(11.5))
+                                    .min_size(Vec2::new(32.0, 24.0)),
+                            )
+                            .clicked()
+                        {
+                            self.config.font_size = (self.config.font_size - 1.0).max(12.0);
+                            self.save_config();
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                // Reading width selector
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("阅读宽度").size(11.5).color(palette.text_secondary));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (label, width) in [("宽屏", 1020.0f32), ("标准", 820.0), ("紧凑", 680.0)] {
+                            let active = (self.config.editor_max_width - width).abs() < 30.0;
+                            let btn = egui::Button::new(
+                                RichText::new(label).size(11.0).color(if active {
+                                    palette.accent
+                                } else {
+                                    palette.text_secondary
+                                }),
+                            )
+                            .fill(if active {
+                                palette.accent_soft
+                            } else {
+                                palette.bg_input
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if active { palette.accent } else { palette.border },
+                            ))
+                            .min_size(Vec2::new(42.0, 24.0));
+                            if ui.add(btn).clicked() {
+                                self.config.editor_max_width = width;
+                                self.save_config();
+                            }
+                        }
+                    });
+                });
+            });
+
+        if close {
+            self.show_appearance_popover = false;
+            self.focus_active_editor();
+        }
+    }
+
+    fn render_quick_switcher(&mut self, ctx: &egui::Context) {
+        if !self.show_quick_switcher {
+            return;
+        }
+        let palette = self.palette.clone();
+
+        // Build candidate list (Markdown notes + PDF documents)
+        let mut entries: Vec<PaletteEntry> = Vec::new();
+        for p in self.file_tree.all_vault_files() {
+            let is_pdf = is_pdf_path(&p);
+            let title = if is_pdf {
+                p.file_name()
+            } else {
+                p.file_stem()
+            }
+            .and_then(|s| s.to_str())
+            .unwrap_or("未命名")
+            .to_string();
+            let subtitle = self
+                .vault_root
+                .as_ref()
+                .and_then(|r| p.parent()?.strip_prefix(r).ok())
+                .map(|rel| rel.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "根目录".to_string());
+            entries.push(PaletteEntry {
+                title,
+                subtitle,
+                badge: if is_pdf { "PDF" } else { "笔记" },
+                kind: PaletteItemKind::OpenFile(p),
+            });
+        }
+
+        // Built-in commands
+        entries.push(PaletteEntry {
+            title: "导出当前笔记为 PDF...".to_string(),
+            subtitle: "含公式、表格、Callout、Mermaid、代码高亮与嵌入图片/PDF (Cmd+Shift+E)".to_string(),
+            badge: "PDF",
+            kind: PaletteItemKind::Action("export_pdf"),
+        });
+        entries.push(PaletteEntry {
+            title: "全仓库全文搜索".to_string(),
+            subtitle: "跨所有笔记搜索知识点、公式与代码 (Cmd+Shift+F)".to_string(),
+            badge: "搜索",
+            kind: PaletteItemKind::Action("global_search"),
+        });
+        entries.push(PaletteEntry {
+            title: "文档内查找".to_string(),
+            subtitle: "在当前打开的笔记中查找关键词 (Cmd+F)".to_string(),
+            badge: "搜索",
+            kind: PaletteItemKind::Action("find_in_file"),
+        });
+        entries.push(PaletteEntry {
+            title: "查看反向链接 (Backlinks)".to_string(),
+            subtitle: "查看当前笔记/定理被哪些笔记引用".to_string(),
+            badge: "反链",
+            kind: PaletteItemKind::Action("show_backlinks"),
+        });
+        entries.push(PaletteEntry {
+            title: "插入 Definition 定义 Callout".to_string(),
+            subtitle: "插入 > [!definition] 块".to_string(),
+            badge: "插入",
+            kind: PaletteItemKind::Action("insert_def"),
+        });
+        entries.push(PaletteEntry {
+            title: "插入 Theorem 定理 Callout".to_string(),
+            subtitle: "插入 > [!theorem] 块".to_string(),
+            badge: "插入",
+            kind: PaletteItemKind::Action("insert_thm"),
+        });
+        entries.push(PaletteEntry {
+            title: "插入 Proof 证明 Callout".to_string(),
+            subtitle: "插入 > [!proof] 块".to_string(),
+            badge: "插入",
+            kind: PaletteItemKind::Action("insert_proof"),
+        });
+        entries.push(PaletteEntry {
+            title: "插入 Example 例题 Callout".to_string(),
+            subtitle: "插入 > [!example] 块".to_string(),
+            badge: "插入",
+            kind: PaletteItemKind::Action("insert_example"),
+        });
+        entries.push(PaletteEntry {
+            title: "插入 Mermaid 流程图模板".to_string(),
+            subtitle: "插入 ```mermaid flowchart 块".to_string(),
+            badge: "插入",
+            kind: PaletteItemKind::Action("insert_mermaid"),
+        });
+        entries.push(PaletteEntry {
+            title: "插入 GFM 表格模板".to_string(),
+            subtitle: "插入 3 列 Markdown 表格".to_string(),
+            badge: "插入",
+            kind: PaletteItemKind::Action("insert_table"),
+        });
+        entries.push(PaletteEntry {
+            title: "打开 PDF 文件...".to_string(),
+            subtitle: "选择本机任意 PDF 文档并记忆阅读位置".to_string(),
+            badge: "PDF",
+            kind: PaletteItemKind::Action("open_pdf"),
+        });
+        entries.push(PaletteEntry {
+            title: "新建笔记".to_string(),
+            subtitle: "在当前仓库创建新 Markdown 文档 (Cmd+N)".to_string(),
+            badge: "命令",
+            kind: PaletteItemKind::Action("new"),
+        });
+        entries.push(PaletteEntry {
+            title: "编辑 LaTeX 自定义宏".to_string(),
+            subtitle: "打开 .obsidian-rs/macros.tex 宏编辑器".to_string(),
+            badge: "命令",
+            kind: PaletteItemKind::Action("macros"),
+        });
+        entries.push(PaletteEntry {
+            title: "切换 Live Preview / 纯源码模式".to_string(),
+            subtitle: "快捷键 Cmd+E".to_string(),
+            badge: "命令",
+            kind: PaletteItemKind::Action("toggle_mode"),
+        });
+        entries.push(PaletteEntry {
+            title: "切换专注写作模式".to_string(),
+            subtitle: "隐藏侧栏和大纲，沉浸写作 (Cmd+Shift+F)".to_string(),
+            badge: "命令",
+            kind: PaletteItemKind::Action("toggle_zen"),
+        });
+        entries.push(PaletteEntry {
+            title: "切换仓库文件夹".to_string(),
+            subtitle: "打开其他本地 Markdown 仓库 (Cmd+O)".to_string(),
+            badge: "命令",
+            kind: PaletteItemKind::Action("open_vault"),
+        });
+        for tid in ThemeId::ALL {
+            entries.push(PaletteEntry {
+                title: format!("主题：{}", tid.display_name()),
+                subtitle: if tid.is_dark() { "深色主题" } else { "浅色主题" }.to_string(),
+                badge: "主题",
+                kind: PaletteItemKind::SetTheme(tid),
+            });
+        }
+        for preset in &self.available_fonts {
+            entries.push(PaletteEntry {
+                title: format!("字体：{}", preset.display_name),
+                subtitle: format!("本机{}字体", preset.category),
+                badge: "字体",
+                kind: PaletteItemKind::SetFont(preset.id.clone()),
+            });
+        }
+
+        let q = self.quick_switcher_query.trim().to_lowercase();
+        let filtered: Vec<PaletteEntry> = entries
+            .into_iter()
+            .filter(|e| {
+                q.is_empty()
+                    || e.title.to_lowercase().contains(&q)
+                    || e.subtitle.to_lowercase().contains(&q)
+                    || e.badge.contains(&q)
+            })
+            .collect();
+
+        if filtered.is_empty() {
+            self.quick_switcher_selected = 0;
+        } else {
+            self.quick_switcher_selected = self.quick_switcher_selected.min(filtered.len() - 1);
+        }
+
+        // Keyboard navigation inside switcher
+        let mut trigger_idx: Option<usize> = None;
+        ctx.input(|i| {
+            if i.key_pressed(Key::ArrowDown) && !filtered.is_empty() {
+                self.quick_switcher_selected = (self.quick_switcher_selected + 1) % filtered.len();
+            } else if i.key_pressed(Key::ArrowUp) && !filtered.is_empty() {
+                self.quick_switcher_selected =
+                    (self.quick_switcher_selected + filtered.len() - 1) % filtered.len();
+            } else if i.key_pressed(Key::Enter) && !filtered.is_empty() {
+                trigger_idx = Some(self.quick_switcher_selected);
+            }
+        });
+
+        // Dim backdrop
+        let screen_rect = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("quick_switcher_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen_rect.min)
+            .show(ctx, |ui| {
+                let (_, bg_resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
+                ui.painter().rect_filled(
+                    screen_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(if palette.dark { 120 } else { 55 }),
+                );
+                if bg_resp.clicked() {
+                    self.show_quick_switcher = false;
+                }
+            });
+
+        egui::Window::new("quick_switcher_modal")
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 72.0))
+            .fixed_size(Vec2::new(540.0, 380.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.bg_elevated)
+                    .stroke(Stroke::new(1.0, palette.border_strong))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(12))
+                    .shadow(palette.popup_shadow()),
+            )
+            .show(ctx, |ui| {
+                // Search header
+                egui::Frame::new()
+                    .fill(palette.bg_input)
+                    .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.55)))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                            paint_icon(ui.painter(), ir, Icon::Search, palette.accent);
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.quick_switcher_query)
+                                    .frame(egui::Frame::NONE)
+                                    .hint_text(
+                                        RichText::new("搜索笔记、主题或命令...")
+                                            .size(14.0)
+                                            .color(palette.text_muted),
+                                    )
+                                    .font(FontId::proportional(14.0))
+                                    .desired_width(ui.available_width() - 44.0),
+                            );
+                            if self.quick_switcher_just_opened {
+                                resp.request_focus();
+                                self.quick_switcher_just_opened = false;
+                            }
+                            ui.label(RichText::new("ESC").size(10.0).color(palette.text_muted));
+                        });
+                    });
+
+                ui.add_space(8.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("quick_switcher_list")
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        if filtered.is_empty() {
+                            ui.add_space(28.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new("没有匹配的结果")
+                                        .size(13.0)
+                                        .color(palette.text_muted),
+                                );
+                            });
+                        } else {
+                            for (idx, entry) in filtered.iter().enumerate() {
+                                let selected = idx == self.quick_switcher_selected;
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 40.0),
+                                    Sense::click(),
+                                );
+                                if resp.hovered() {
+                                    self.quick_switcher_selected = idx;
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                let bg = if selected {
+                                    palette.accent_soft
+                                } else if resp.hovered() {
+                                    palette.bg_tab_hover
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+
+                                ui.painter().text(
+                                    Pos2::new(rect.left() + 12.0, rect.top() + 12.0),
+                                    Align2::LEFT_CENTER,
+                                    &entry.title,
+                                    FontId::proportional(13.0),
+                                    if selected {
+                                        palette.heading
+                                    } else {
+                                        palette.text_primary
+                                    },
+                                );
+                                ui.painter().text(
+                                    Pos2::new(rect.left() + 12.0, rect.bottom() - 11.0),
+                                    Align2::LEFT_CENTER,
+                                    &entry.subtitle,
+                                    FontId::proportional(10.5),
+                                    palette.text_muted,
+                                );
+
+                                // Right badge
+                                let badge_rect = Rect::from_center_size(
+                                    Pos2::new(rect.right() - 28.0, rect.center().y),
+                                    Vec2::new(38.0, 18.0),
+                                );
+                                ui.painter().rect_filled(
+                                    badge_rect,
+                                    CornerRadius::same(5),
+                                    if selected {
+                                        palette.accent.gamma_multiply(0.25)
+                                    } else {
+                                        palette.bg_input
+                                    },
+                                );
+                                ui.painter().text(
+                                    badge_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    entry.badge,
+                                    FontId::proportional(10.0),
+                                    if selected {
+                                        palette.accent
+                                    } else {
+                                        palette.text_muted
+                                    },
+                                );
+
+                                if resp.clicked() {
+                                    trigger_idx = Some(idx);
+                                }
+                            }
+                        }
+                    });
+            });
+
+        if let Some(idx) = trigger_idx {
+            if let Some(entry) = filtered.get(idx) {
+                self.show_quick_switcher = false;
+                match &entry.kind {
+                    PaletteItemKind::OpenFile(p) => self.open_file(p.clone()),
+                    PaletteItemKind::SetTheme(tid) => {
+                        self.set_theme(*tid);
+                        self.focus_active_editor();
+                    }
+                    PaletteItemKind::SetFont(fid) => {
+                        self.set_font_family(fid);
+                        self.focus_active_editor();
+                    }
+                    PaletteItemKind::Action(act) => match *act {
+                        "export_pdf" => {
+                            if self.tabs.get(self.active_tab_idx).is_some_and(|t| !t.is_pdf()) {
+                                self.show_export_pdf_modal = true;
+                            } else {
+                                self.set_toast("请先打开一个 Markdown 笔记");
+                            }
+                        }
+                        "global_search" => {
+                            self.config.zen_mode = false;
+                            self.config.sidebar_open = true;
+                            self.left_panel_search = true;
+                            self.fulltext_dirty = true;
+                            self.fulltext_just_opened = true;
+                            self.save_config();
+                        }
+                        "find_in_file" => {
+                            if self.tabs.get(self.active_tab_idx).is_some_and(|t| !t.is_pdf()) {
+                                self.show_find_bar = true;
+                                self.find_just_opened = true;
+                            }
+                        }
+                        "show_backlinks" => {
+                            self.config.zen_mode = false;
+                            self.config.outline_open = true;
+                            self.right_panel_backlinks = true;
+                            self.vault_index.mark_dirty();
+                            self.save_config();
+                        }
+                        "insert_def" => self.insert_snippet_at_cursor("\n> [!definition] 定义标题\n> 在此输入定义内容与公式 $x \\in X$。\n\n"),
+                        "insert_thm" => self.insert_snippet_at_cursor("\n> [!theorem] 定理标题\n> 设条件成立，则结论：\n> $$\n> f(x) = y\n> $$\n\n"),
+                        "insert_proof" => self.insert_snippet_at_cursor("\n> [!proof]\n> 证明过程：\n\n"),
+                        "insert_example" => self.insert_snippet_at_cursor("\n> [!example] 例题\n> 考虑具体情形：\n\n"),
+                        "insert_mermaid" => self.insert_snippet_at_cursor("\n```mermaid\nflowchart TD\n    A[前提] --> B{条件}\n    B -->|成立| C([结论])\n    B -.->|反例| D[注记]\n```\n\n"),
+                        "insert_table" => self.insert_snippet_at_cursor("\n| 符号 | 含义 | 备注 |\n| :--- | :---: | ---: |\n| $x$ | 变量 | 实数 |\n| $f(x)$ | 函数 | 连续 |\n\n"),
+                        "open_pdf" => self.pick_pdf_dialog(),
+                        "new" => self.create_new_note_auto(),
+                        "macros" => {
+                            self.macros_draft = self.vault_macros_raw.clone();
+                            self.show_macros_modal = true;
+                        }
+                        "toggle_mode" => {
+                            self.config.live_preview = !self.config.live_preview;
+                            for tab in &mut self.tabs {
+                                tab.reset_layout_cache();
+                            }
+                            self.save_config();
+                            self.focus_active_editor();
+                        }
+                        "toggle_zen" => {
+                            self.config.zen_mode = !self.config.zen_mode;
+                            self.save_config();
+                            self.focus_active_editor();
+                        }
+                        "open_vault" => self.pick_vault_dialog(),
+                        _ => {}
+                    },
+                }
+            }
+        }
+    }
+
+    fn render_macros_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_macros_modal {
+            return;
+        }
+        let mut open = true;
+        let mut should_save = false;
+        let palette = self.palette.clone();
+
+        egui::Window::new("∑ 自定义 LaTeX 宏")
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(false)
+            .default_size(Vec2::new(640.0, 460.0))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.bg_elevated)
+                    .stroke(Stroke::new(1.0, palette.border_strong))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(16))
+                    .shadow(palette.popup_shadow()),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "仓库级宏文件 (.obsidian-rs/macros.tex) · 支持 \\newcommand、\\renewcommand、\\providecommand、\\def 与 \\DeclareMathOperator。",
+                    )
+                    .size(12.0)
+                    .color(palette.text_secondary),
+                );
+                ui.add_space(10.0);
+
+                egui::Frame::new()
+                    .fill(palette.bg_code)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(320.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.macros_draft)
+                                        .frame(egui::Frame::NONE)
+                                        .code_editor()
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(16)
+                                        .font(FontId::monospace(13.0)),
+                                );
+                            });
+                    });
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let save_btn = egui::Button::new(
+                        RichText::new("保存并应用")
+                            .size(12.5)
+                            .strong()
+                            .color(palette.accent_fg),
+                    )
+                    .fill(palette.accent)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(96.0, 30.0));
+                    if ui.add(save_btn).clicked() {
+                        should_save = true;
+                    }
+                    let cancel_btn = egui::Button::new(
+                        RichText::new("取消")
+                            .size(12.5)
+                            .color(palette.text_secondary),
+                    )
+                    .fill(palette.bg_input)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(68.0, 30.0));
+                    if ui.add(cancel_btn).clicked() {
+                        self.show_macros_modal = false;
+                        self.focus_active_editor();
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let mut preview = MacroRegistry::new();
+                        preview.load_tex_str(&self.macros_draft);
+                        egui::Frame::new()
+                            .fill(palette.accent_soft)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("已识别 {} 个宏", preview.len()))
+                                        .size(11.5)
+                                        .color(palette.accent),
+                                );
+                            });
+                    });
+                });
+            });
+
+        if should_save {
+            if let Some(root) = self.vault_root.clone() {
+                if let Err(e) = MacroRegistry::save_to_vault(&root, &self.macros_draft) {
+                    self.set_toast(format!("宏保存失败: {e}"));
+                } else {
+                    self.recent_self_writes
+                        .insert(vault_macros_path(&root), Instant::now());
+                    self.vault_macros_raw = self.macros_draft.clone();
+                    let mut reg = MacroRegistry::new();
+                    reg.load_tex_str(&self.vault_macros_raw);
+                    self.vault_macros = reg;
+                    self.math_renderer.invalidate_all();
+                    self.set_toast(format!("已保存 {} 个自定义宏", self.vault_macros.len()));
+                    self.show_macros_modal = false;
+                    self.focus_active_editor();
+                }
+            }
+        } else if !open {
+            self.show_macros_modal = false;
+            self.focus_active_editor();
+        }
+    }
+
+    fn render_close_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(idx) = self.pending_close_tab else {
+            return;
+        };
+        let Some(title) = self.tabs.get(idx).map(|t| t.title.clone()) else {
+            self.pending_close_tab = None;
+            return;
+        };
+        let palette = self.palette.clone();
+
+        egui::Window::new("未保存的修改")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.bg_elevated)
+                    .stroke(Stroke::new(1.0, palette.border_strong))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(18))
+                    .shadow(palette.popup_shadow()),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("“{title}” 还有未保存的修改，是否保存？"))
+                        .size(13.5)
+                        .color(palette.text_primary),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    let save_btn = egui::Button::new(
+                        RichText::new("保存并关闭")
+                            .size(12.5)
+                            .strong()
+                            .color(palette.accent_fg),
+                    )
+                    .fill(palette.accent)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(92.0, 30.0));
+                    if ui.add(save_btn).clicked() {
+                        self.save_tab(idx);
+                        self.close_tab(idx, true);
+                        self.pending_close_tab = None;
+                    }
+                    let discard_btn = egui::Button::new(
+                        RichText::new("不保存").size(12.5).color(palette.danger),
+                    )
+                    .fill(palette.danger.gamma_multiply(0.12))
+                    .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.4)))
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(68.0, 30.0));
+                    if ui.add(discard_btn).clicked() {
+                        self.close_tab(idx, true);
+                        self.pending_close_tab = None;
+                    }
+                    let cancel_btn = egui::Button::new(
+                        RichText::new("取消")
+                            .size(12.5)
+                            .color(palette.text_secondary),
+                    )
+                    .fill(palette.bg_input)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(64.0, 30.0));
+                    if ui.add(cancel_btn).clicked() {
+                        self.pending_close_tab = None;
+                        self.focus_active_editor();
+                    }
+                });
+            });
+    }
+}
+
+impl eframe::App for ObsidianApp {
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_watcher();
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if !self.theme_applied {
+            self.palette.apply_to_ctx(&ctx);
+            self.theme_applied = true;
+        }
+
+        self.math_renderer.begin_frame();
+        self.media_renderer.begin_frame(&ctx);
+        self.handle_global_shortcuts(&ctx);
+
+        let palette = self.palette.clone();
+        let active_path: Option<PathBuf> =
+            self.tabs.get(self.active_tab_idx).map(|t| t.path.clone());
+        let dirty_files: HashSet<PathBuf> = self
+            .tabs
+            .iter()
+            .filter(|t| t.is_dirty())
+            .map(|t| t.path.clone())
+            .collect();
+
+        // Far-left Activity Rail (hidden in Zen Mode)
+        if !self.config.zen_mode {
+            egui::Panel::left("activity_rail")
+                .resizable(false)
+                .exact_size(46.0)
+                .frame(egui::Frame::new().fill(palette.bg_rail))
+                .show(ui, |ui| {
+                    self.render_activity_rail(ui);
+                    let r = ui.max_rect();
+                    ui.painter().line_segment(
+                        [r.right_top(), r.right_bottom()],
+                        Stroke::new(1.0, palette.border),
+                    );
+                });
+        }
+
+        // Bottom status bar
+        egui::Panel::bottom("status_bar")
+            .frame(egui::Frame::new().fill(palette.bg_sidebar))
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                ui.painter().line_segment(
+                    [rect.left_top(), rect.right_top()],
+                    Stroke::new(1.0, palette.border),
+                );
+                self.render_status_bar(ui);
+            });
+
+        // Left collapsible file tree / full-text search sidebar
+        if self.config.sidebar_open && !self.config.zen_mode {
+            let mut tree_actions = Vec::new();
+            egui::Panel::left("sidebar")
+                .resizable(true)
+                .default_size(self.config.sidebar_width)
+                .size_range(190.0..=420.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.bg_sidebar)
+                        .inner_margin(Margin::symmetric(10, 10)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let tab_btn = |ui: &mut egui::Ui, label: &str, active: bool| -> bool {
+                            let bw = 72.0;
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(bw, 24.0), Sense::click());
+                            if active {
+                                ui.painter().rect_filled(rect, CornerRadius::same(6), palette.accent_soft);
+                            } else if resp.hovered() {
+                                ui.painter().rect_filled(rect, CornerRadius::same(6), palette.bg_tab_hover);
+                            }
+                            ui.painter().text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                label,
+                                FontId::proportional(11.5),
+                                if active { palette.accent } else { palette.text_secondary },
+                            );
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            resp.clicked()
+                        };
+                        if tab_btn(ui, "文件树", !self.left_panel_search) {
+                            self.left_panel_search = false;
+                        }
+                        if tab_btn(ui, "全文搜索", self.left_panel_search) {
+                            self.left_panel_search = true;
+                            self.fulltext_dirty = true;
+                            self.fulltext_just_opened = true;
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    if self.left_panel_search {
+                        self.render_fulltext_search_panel(ui);
+                    } else {
+                        let macro_count = self.vault_macros.len();
+                        tree_actions = self.file_tree.ui(
+                            ui,
+                            &palette,
+                            active_path.as_deref(),
+                            &dirty_files,
+                            macro_count,
+                        );
+                    }
+                    let r = ui.max_rect();
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(r.right() + 10.0, r.top() - 10.0),
+                            Pos2::new(r.right() + 10.0, r.bottom() + 10.0),
+                        ],
+                        Stroke::new(1.0, palette.border),
+                    );
+                });
+            self.handle_tree_actions(tree_actions);
+        }
+
+        // Top unified tab bar
+        egui::Panel::top("tab_bar")
+            .frame(egui::Frame::new().fill(palette.bg_tabbar))
+            .show(ui, |ui| {
+                self.render_tab_bar(ui);
+            });
+
+        // Right collapsible outline / TOC panel
+        if self.config.outline_open && !self.config.zen_mode {
+            egui::Panel::right("outline_panel")
+                .resizable(true)
+                .default_size(self.config.outline_width)
+                .size_range(170.0..=340.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.bg_sidebar)
+                        .inner_margin(Margin::symmetric(12, 12)),
+                )
+                .show(ui, |ui| {
+                    let r = ui.max_rect();
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(r.left() - 12.0, r.top() - 12.0),
+                            Pos2::new(r.left() - 12.0, r.bottom() + 12.0),
+                        ],
+                        Stroke::new(1.0, palette.border),
+                    );
+                    self.render_outline_panel(ui);
+                });
+        }
+
+        // Main central Live Preview editor pane
+        let mut link_to_open: Option<(String, bool)> = None;
+        let mut do_save_active = false;
+        let font_size = self.config.font_size;
+        let max_col_width = self.config.editor_max_width;
+        let live_preview = self.config.live_preview;
+        let any_modal_open = self.show_macros_modal
+            || self.show_quick_switcher
+            || self.show_export_pdf_modal
+            || self.show_find_bar
+            || self.pending_close_tab.is_some();
+
+        let mut pdf_state_to_persist: Option<(PathBuf, PdfReadingState)> = None;
+        let mut copy_req: Option<(String, String)> = None;
+        let vault_root_clone = self.vault_root.clone();
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(palette.bg_editor))
+            .show(ui, |ui| {
+                if !self.tabs.is_empty() {
+                    let is_active_pdf = self
+                        .tabs
+                        .get(self.active_tab_idx)
+                        .is_some_and(|t| t.is_pdf());
+
+                    if is_active_pdf {
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                            let rel_path = vault_root_clone
+                                .as_ref()
+                                .and_then(|r| tab.path.strip_prefix(r).ok())
+                                .unwrap_or(&tab.path);
+                            let parts: Vec<String> = rel_path
+                                .iter()
+                                .filter_map(|p| p.to_str())
+                                .map(|s| s.to_string())
+                                .collect();
+                            if let TabContent::Pdf { viewer } = &mut tab.content {
+                                viewer.render_toolbar(ui, &parts, &palette);
+                                viewer.ui(ui, &palette, !any_modal_open);
+                                if let Some(state) = viewer.take_debounced_save() {
+                                    pdf_state_to_persist = Some((tab.path.clone(), state));
+                                }
+                            }
+                        }
+                    } else {
+                        // Breadcrumb + quick formatting header
+                        let (fmt_req, save_req) = self.render_document_header(ui);
+                        if save_req {
+                            do_save_active = true;
+                        }
+                        if self.show_find_bar {
+                            self.render_find_bar(ui);
+                        }
+                        if let Some(fmt) = fmt_req {
+                            if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                                if let TabContent::Markdown { doc, editor, .. } = &mut tab.content {
+                                    editor.apply_format(doc, fmt);
+                                }
+                            }
+                        }
+
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                            let tab_path = tab.path.clone();
+                            if let TabContent::Markdown {
+                                doc,
+                                editor,
+                                external_conflict,
+                            } = &mut tab.content
+                            {
+                                // External conflict banner if file modified on disk while dirty locally
+                                if *external_conflict {
+                                    let mut reload = false;
+                                    let mut dismiss = false;
+                                    egui::Frame::new()
+                                        .fill(palette.bg_banner)
+                                        .inner_margin(Margin::symmetric(16, 8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("⚠  磁盘上的文件已被外部修改，当前标签页有未保存改动。")
+                                                        .size(12.5)
+                                                        .color(palette.warning),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if ui.button("保留本地").clicked() {
+                                                            dismiss = true;
+                                                        }
+                                                        if ui.button("重新加载磁盘版本").clicked() {
+                                                            reload = true;
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    if reload {
+                                        if let Ok(content) = std::fs::read_to_string(&tab_path) {
+                                            doc.replace_all_from_disk(&content);
+                                            editor.reset_layout_cache();
+                                            *external_conflict = false;
+                                        }
+                                    } else if dismiss {
+                                        *external_conflict = false;
+                                    }
+                                }
+
+                                let editor_id =
+                                    egui::Id::unique(("live_preview_editor", &tab_path));
+                                let mut extra = crate::editor::EditorExtra {
+                                    doc_path: Some(&tab_path),
+                                    vault_root: vault_root_clone.as_deref(),
+                                    media: Some(&mut self.media_renderer),
+                                };
+                                let actions = editor.ui_with_extra(
+                                    ui,
+                                    doc,
+                                    &mut self.math_renderer,
+                                    &self.vault_macros,
+                                    &palette,
+                                    font_size,
+                                    &self.editor_fonts,
+                                    max_col_width,
+                                    live_preview,
+                                    !any_modal_open,
+                                    editor_id,
+                                    &mut extra,
+                                );
+                                for act in actions {
+                                    match act {
+                                        EditorAction::OpenLink {
+                                            target,
+                                            is_wikilink,
+                                        } => {
+                                            link_to_open = Some((target, is_wikilink));
+                                        }
+                                        EditorAction::CopyText { text, toast } => {
+                                            copy_req = Some((text, toast));
+                                        }
+                                        EditorAction::CursorOrContentChanged => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Refined empty state
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(ui.available_height() * 0.30);
+                        let (logo_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
+                        let c = logo_rect.center();
+                        let crystal = vec![
+                            Pos2::new(c.x, c.y - 20.0),
+                            Pos2::new(c.x + 16.0, c.y - 4.0),
+                            Pos2::new(c.x + 10.0, c.y + 19.0),
+                            Pos2::new(c.x - 10.0, c.y + 19.0),
+                            Pos2::new(c.x - 16.0, c.y - 2.0),
+                        ];
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            crystal,
+                            palette.accent_soft,
+                            Stroke::new(1.8, palette.accent),
+                        ));
+                        ui.add_space(14.0);
+                        ui.label(
+                            RichText::new("Obsidian-RS")
+                                .size(24.0)
+                                .strong()
+                                .color(palette.heading),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("纯 Rust 原生 Markdown + LaTeX 实时预览笔记空间")
+                                .size(13.5)
+                                .color(palette.text_muted),
+                        );
+                        ui.add_space(20.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space((ui.available_width() - 216.0).max(0.0) * 0.5);
+                            let new_btn = egui::Button::new(
+                                RichText::new("新建笔记 (Cmd+N)")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(palette.accent_fg),
+                            )
+                            .fill(palette.accent)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(136.0, 34.0));
+                            if ui.add(new_btn).clicked() {
+                                self.create_new_note_auto();
+                            }
+                            let cmd_btn = egui::Button::new(
+                                RichText::new("快速跳转")
+                                    .size(12.5)
+                                    .color(palette.text_secondary),
+                            )
+                            .fill(palette.bg_elevated)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(74.0, 34.0));
+                            if ui.add(cmd_btn).clicked() {
+                                self.open_quick_switcher();
+                            }
+                        });
+                    });
+                }
+            });
+
+        if let Some((pdf_path, state)) = pdf_state_to_persist {
+            self.config.pdf_positions.insert(pdf_path, state);
+            self.config.save();
+        }
+        if do_save_active {
+            self.save_active_tab();
+        }
+        if let Some((text, toast)) = copy_req {
+            ctx.copy_text(text);
+            self.set_toast(toast);
+        }
+        if let Some((target, is_wikilink)) = link_to_open {
+            self.handle_markdown_link(&target, is_wikilink);
+        }
+
+        self.render_appearance_popover(&ctx);
+        self.render_quick_switcher(&ctx);
+        self.render_macros_modal(&ctx);
+        self.render_export_pdf_modal(&ctx);
+        self.render_close_confirm_modal(&ctx);
+
+        if !self.perf_logged {
+            self.perf_logged = true;
+            let first_frame_ms = self.launch_instant.elapsed().as_secs_f32() * 1000.0;
+            self.startup_ms = first_frame_ms;
+            if std::env::var_os("OBSIDIAN_RS_LOG_PERF").is_some() {
+                eprintln!(
+                    "PERF: first_frame_ms={first_frame_ms:.2} rendered_formulas={} cache_len={}",
+                    self.math_renderer.rendered_this_frame,
+                    self.math_renderer.cache_len()
+                );
+            }
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.save_config();
+    }
+}
+
+#[allow(dead_code)]
+fn _path_is_inside(root: &Path, path: &Path) -> bool {
+    path.starts_with(root)
+}
+
+fn parse_pdf_page_anchor(frag: &str) -> Option<usize> {
+    let f = frag.trim();
+    if f.is_empty() {
+        return None;
+    }
+    let first_part = f.split('&').next().unwrap_or(f).trim();
+    if first_part.len() >= 5 && first_part[..5].eq_ignore_ascii_case("page=") {
+        return first_part[5..].trim().parse::<usize>().ok().filter(|&n| n >= 1);
+    }
+    first_part.parse::<usize>().ok().filter(|&n| n >= 1)
+}
+
+impl ObsidianApp {
+    fn insert_snippet_at_cursor(&mut self, snippet: &str) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+            if let TabContent::Markdown { doc, editor, .. } = &mut tab.content {
+                doc.insert_text(snippet);
+                editor.need_scroll_to_cursor = true;
+                editor.request_focus();
+            }
+        }
+    }
+
+    fn render_fulltext_search_panel(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette.clone();
+        let search_frame = egui::Frame::new()
+            .fill(palette.bg_input)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::symmetric(8, 5));
+
+        search_frame.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (mr, _) = ui.allocate_exact_size(Vec2::splat(12.5), Sense::hover());
+                paint_icon(ui.painter(), mr, Icon::Search, palette.text_muted);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.fulltext_query)
+                        .frame(egui::Frame::NONE)
+                        .hint_text(
+                            RichText::new("搜索全文、公式、代码...")
+                                .size(12.0)
+                                .color(palette.text_muted),
+                        )
+                        .font(FontId::proportional(12.0))
+                        .desired_width((ui.available_width() - 32.0).max(40.0)),
+                );
+                if self.fulltext_just_opened {
+                    resp.request_focus();
+                    self.fulltext_just_opened = false;
+                }
+                let aa_btn = egui::Button::new(
+                    RichText::new("Aa")
+                        .size(10.5)
+                        .color(if self.fulltext_case_sensitive {
+                            palette.accent
+                        } else {
+                            palette.text_muted
+                        }),
+                )
+                .fill(if self.fulltext_case_sensitive {
+                    palette.accent_soft
+                } else {
+                    Color32::TRANSPARENT
+                })
+                .stroke(Stroke::NONE)
+                .min_size(Vec2::new(22.0, 18.0));
+                if ui.add(aa_btn).on_hover_text("区分大小写").clicked() {
+                    self.fulltext_case_sensitive = !self.fulltext_case_sensitive;
+                    self.fulltext_dirty = true;
+                }
+            });
+        });
+
+        if self.fulltext_dirty
+            || self.fulltext_query != self.fulltext_last_query
+            || self.fulltext_case_sensitive != self.fulltext_last_case
+        {
+            self.fulltext_last_query = self.fulltext_query.clone();
+            self.fulltext_last_case = self.fulltext_case_sensitive;
+            self.fulltext_dirty = false;
+            let open_bufs: Vec<(PathBuf, String)> = self
+                .tabs
+                .iter()
+                .filter_map(|t| match &t.content {
+                    TabContent::Markdown { doc, .. } if doc.is_dirty() => {
+                        Some((t.path.clone(), doc.full_text()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            self.fulltext_results = self.vault_index.search(
+                &self.fulltext_query,
+                self.fulltext_case_sensitive,
+                &open_bufs,
+                60,
+                8,
+            );
+        }
+
+        ui.add_space(6.0);
+        let total_hits: usize = self.fulltext_results.iter().map(|f| f.matches.len()).sum();
+        ui.horizontal(|ui| {
+            let summary = if self.fulltext_query.trim().is_empty() {
+                "输入关键词开始全库搜索".to_string()
+            } else {
+                format!("{} 个文件 · {} 处匹配", self.fulltext_results.len(), total_hits)
+            };
+            ui.label(RichText::new(summary).size(10.5).color(palette.text_muted));
+        });
+        ui.add_space(6.0);
+
+        let mut jump_target: Option<(PathBuf, usize, usize)> = None;
+        let scroll_h = (ui.available_height() - 10.0).max(40.0);
+        egui::ScrollArea::vertical()
+            .id_salt("fulltext_search_scroll")
+            .max_height(scroll_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                if self.fulltext_query.trim().is_empty() {
+                    return;
+                }
+                if self.fulltext_results.is_empty() {
+                    ui.add_space(20.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("未找到匹配内容")
+                                .size(12.0)
+                                .color(palette.text_muted),
+                        );
+                    });
+                    return;
+                }
+                for file_res in &self.fulltext_results {
+                    egui::Frame::new()
+                        .fill(palette.bg_elevated)
+                        .stroke(Stroke::new(1.0, palette.border))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let hdr = ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&file_res.title)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(palette.heading),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{}", file_res.matches.len().max(1)))
+                                            .size(10.0)
+                                            .color(palette.accent),
+                                    );
+                                });
+                            });
+                            if hdr.response.interact(Sense::click()).clicked() {
+                                jump_target = Some((file_res.path.clone(), 0, 0));
+                            }
+                            for m in &file_res.matches {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 20.0),
+                                    Sense::click(),
+                                );
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(4),
+                                        palette.accent_soft,
+                                    );
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                let ltag = format!("{} ", m.line_num);
+                                ui.painter().text(
+                                    Pos2::new(rect.left() + 4.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    &ltag,
+                                    FontId::monospace(9.5),
+                                    palette.text_muted,
+                                );
+                                let lx = rect.left() + 28.0;
+                                let clip = Rect::from_min_max(
+                                    Pos2::new(lx, rect.top()),
+                                    Pos2::new(rect.right() - 4.0, rect.bottom()),
+                                );
+                                let before = m.line_text[..m.match_start_in_line.min(m.line_text.len())].trim_start();
+                                let before_trim = if before.chars().count() > 14 {
+                                    let skip = before.chars().count() - 14;
+                                    let start_b = before.char_indices().nth(skip).map(|(i, _)| i).unwrap_or(0);
+                                    format!("…{}", &before[start_b..])
+                                } else {
+                                    before.to_string()
+                                };
+                                let matched = &m.line_text[m.match_start_in_line.min(m.line_text.len())..m.match_end_in_line.min(m.line_text.len())];
+                                let after = &m.line_text[m.match_end_in_line.min(m.line_text.len())..];
+                                let mut job = egui::text::LayoutJob::default();
+                                job.append(
+                                    &before_trim,
+                                    0.0,
+                                    egui::text::TextFormat {
+                                        font_id: FontId::proportional(11.0),
+                                        color: palette.text_secondary,
+                                        ..Default::default()
+                                    },
+                                );
+                                job.append(
+                                    matched,
+                                    0.0,
+                                    egui::text::TextFormat {
+                                        font_id: FontId::proportional(11.0),
+                                        color: palette.heading,
+                                        background: palette.warning.gamma_multiply(0.32),
+                                        ..Default::default()
+                                    },
+                                );
+                                job.append(
+                                    after,
+                                    0.0,
+                                    egui::text::TextFormat {
+                                        font_id: FontId::proportional(11.0),
+                                        color: palette.text_secondary,
+                                        ..Default::default()
+                                    },
+                                );
+                                let g = ui.fonts_mut(|f| f.layout_job(job));
+                                ui.painter()
+                                    .with_clip_rect(clip)
+                                    .galley(Pos2::new(lx, rect.top() + 3.0), g, palette.text_secondary);
+                                if resp.clicked() {
+                                    jump_target = Some((file_res.path.clone(), m.byte_start, m.byte_end));
+                                }
+                            }
+                        });
+                }
+            });
+
+        if let Some((path, s, e)) = jump_target {
+            self.open_file(path);
+            if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                if let TabContent::Markdown { doc, editor, .. } = &mut tab.content {
+                    editor.jump_to_range(doc, s, e);
+                }
+            }
+        }
+    }
+
+    fn render_find_bar(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette.clone();
+        let mut jump_to: Option<(usize, usize)> = None;
+        let mut close = false;
+
+        let active_text = self.tabs.get(self.active_tab_idx).and_then(|t| match &t.content {
+            TabContent::Markdown { doc, .. } => Some(doc.full_text()),
+            TabContent::Pdf { .. } => None,
+        });
+        let hits = active_text
+            .as_deref()
+            .map(|t| find_all_in_text(t, &self.find_query, self.find_case_sensitive))
+            .unwrap_or_default();
+        if !hits.is_empty() {
+            self.find_active_idx %= hits.len();
+        } else {
+            self.find_active_idx = 0;
+        }
+
+        egui::Frame::new()
+            .fill(palette.bg_elevated)
+            .inner_margin(Margin::symmetric(14, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                    paint_icon(ui.painter(), ir, Icon::Search, palette.text_muted);
+
+                    let prev_q = self.find_query.clone();
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.find_query)
+                            .hint_text("查找当前文档内容...")
+                            .font(FontId::proportional(12.5))
+                            .desired_width(220.0),
+                    );
+                    if self.find_just_opened {
+                        resp.request_focus();
+                        self.find_just_opened = false;
+                    }
+                    if self.find_query != prev_q {
+                        self.find_active_idx = 0;
+                        if let Some(txt) = active_text.as_deref() {
+                            let new_hits = find_all_in_text(txt, &self.find_query, self.find_case_sensitive);
+                            if let Some(&first) = new_hits.first() {
+                                jump_to = Some(first);
+                            }
+                        }
+                    }
+
+                    let aa = ui.add(
+                        egui::Button::new(
+                            RichText::new("Aa")
+                                .size(11.0)
+                                .color(if self.find_case_sensitive { palette.accent } else { palette.text_muted }),
+                        )
+                        .fill(if self.find_case_sensitive { palette.accent_soft } else { palette.bg_input })
+                        .min_size(Vec2::new(26.0, 22.0)),
+                    );
+                    if aa.on_hover_text("区分大小写").clicked() {
+                        self.find_case_sensitive = !self.find_case_sensitive;
+                    }
+
+                    let count_lbl = if self.find_query.is_empty() {
+                        "".to_string()
+                    } else if hits.is_empty() {
+                        "无匹配".to_string()
+                    } else {
+                        format!("{} / {}", self.find_active_idx + 1, hits.len())
+                    };
+                    ui.label(RichText::new(count_lbl).size(11.0).color(palette.text_muted));
+
+                    let enter_pressed = resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let shift_held = ui.input(|i| i.modifiers.shift);
+                    if (ui.add(egui::Button::new("↑").min_size(Vec2::new(24.0, 22.0))).clicked()
+                        || (enter_pressed && shift_held))
+                        && !hits.is_empty()
+                    {
+                        self.find_active_idx = (self.find_active_idx + hits.len() - 1) % hits.len();
+                        jump_to = Some(hits[self.find_active_idx]);
+                    }
+                    if (ui.add(egui::Button::new("↓").min_size(Vec2::new(24.0, 22.0))).clicked()
+                        || (enter_pressed && !shift_held))
+                        && !hits.is_empty()
+                    {
+                        self.find_active_idx = (self.find_active_idx + 1) % hits.len();
+                        jump_to = Some(hits[self.find_active_idx]);
+                    }
+                    if icon_button(
+                        ui,
+                        Icon::Close,
+                        22.0,
+                        11.0,
+                        false,
+                        palette.text_muted,
+                        palette.heading,
+                        palette.bg_tab_hover,
+                        palette.accent_soft,
+                        "关闭 (Esc)",
+                    )
+                    .clicked()
+                    {
+                        close = true;
+                    }
+                });
+            });
+        let r = ui.min_rect();
+        ui.painter().line_segment(
+            [Pos2::new(r.left(), r.bottom()), Pos2::new(r.right(), r.bottom())],
+            Stroke::new(1.0, palette.border_subtle),
+        );
+
+        if let Some((s, e)) = jump_to {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                if let TabContent::Markdown { doc, editor, .. } = &mut tab.content {
+                    editor.jump_to_range(doc, s, e);
+                }
+            }
+        }
+        if close {
+            self.show_find_bar = false;
+            self.focus_active_editor();
+        }
+    }
+
+    fn render_export_pdf_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_export_pdf_modal {
+            return;
+        }
+        let palette = self.palette.clone();
+        let mut open = true;
+        let mut do_export = false;
+        let default_title = self
+            .tabs
+            .get(self.active_tab_idx)
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| "未命名笔记".to_string());
+
+        egui::Window::new("导出为 PDF")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .fixed_size(Vec2::new(470.0, 280.0))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.bg_elevated)
+                    .stroke(Stroke::new(1.0, palette.border_strong))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(18))
+                    .shadow(palette.popup_shadow()),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("导出文档：{default_title}.pdf"))
+                        .size(13.0)
+                        .strong()
+                        .color(palette.heading),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("纯原生矢量 PDF 渲染 · 自动包含 LaTeX 公式与宏、表格、Callout、Mermaid、代码高亮与嵌入图片/PDF。")
+                        .size(11.0)
+                        .color(palette.text_secondary),
+                );
+                ui.add_space(12.0);
+
+                egui::Grid::new("export_pdf_grid")
+                    .num_columns(2)
+                    .spacing([14.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("纸张尺寸").size(12.0).color(palette.text_secondary));
+                        ui.horizontal(|ui| {
+                            for p in [PdfPaperSize::A4, PdfPaperSize::Letter] {
+                                let act = self.export_pdf_paper == p;
+                                if ui.selectable_label(act, p.label()).clicked() {
+                                    self.export_pdf_paper = p;
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(RichText::new("正文字体").size(12.0).color(palette.text_secondary));
+                        ui.horizontal(|ui| {
+                            for f in [PdfFontStyle::Sans, PdfFontStyle::Serif] {
+                                let act = self.export_pdf_font == f;
+                                if ui.selectable_label(act, f.label()).clicked() {
+                                    self.export_pdf_font = f;
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    });
+
+                ui.add_space(10.0);
+                ui.checkbox(&mut self.export_pdf_hf, "显示页眉与页码");
+                ui.checkbox(&mut self.export_pdf_open_after, "导出完成后在 Obsidian-RS 中打开");
+
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    let exp_btn = egui::Button::new(
+                        RichText::new("选择位置并导出...")
+                            .size(12.5)
+                            .strong()
+                            .color(palette.accent_fg),
+                    )
+                    .fill(palette.accent)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(142.0, 32.0));
+                    if ui.add(exp_btn).clicked() {
+                        do_export = true;
+                    }
+                    if ui
+                        .add(egui::Button::new("取消").min_size(Vec2::new(66.0, 32.0)))
+                        .clicked()
+                    {
+                        self.show_export_pdf_modal = false;
+                        self.focus_active_editor();
+                    }
+                });
+            });
+
+        if do_export {
+            self.show_export_pdf_modal = false;
+            if let Some(out_path) = rfd::FileDialog::new()
+                .set_title("导出 Markdown 为 PDF")
+                .set_file_name(format!("{default_title}.pdf"))
+                .add_filter("PDF 文档", &["pdf"])
+                .save_file()
+            {
+                let res = self.tabs.get(self.active_tab_idx).and_then(|tab| {
+                    if let TabContent::Markdown { doc, .. } = &tab.content {
+                        let opts = PdfExportOptions {
+                            paper_size: self.export_pdf_paper,
+                            font_style: self.export_pdf_font,
+                            base_font_size: 10.5,
+                            include_header_footer: self.export_pdf_hf,
+                            doc_title: tab.title.clone(),
+                        };
+                        Some(export_markdown_to_pdf(
+                            doc,
+                            Some(&tab.path),
+                            self.vault_root.as_deref(),
+                            &self.vault_macros,
+                            &out_path,
+                            &opts,
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                match res {
+                    Some(Ok(r)) => {
+                        self.set_toast(format!(
+                            "已导出 PDF（{} 页）: {}",
+                            r.pages,
+                            out_path.file_name().and_then(|s| s.to_str()).unwrap_or("output.pdf")
+                        ));
+                        if self.export_pdf_open_after {
+                            self.open_file(r.output_path);
+                        }
+                    }
+                    Some(Err(e)) => self.set_toast(format!("PDF 导出失败: {e}")),
+                    None => self.set_toast("当前标签页不是 Markdown 文档"),
+                }
+            }
+        } else if !open {
+            self.show_export_pdf_modal = false;
+            self.focus_active_editor();
+        }
+    }
+}

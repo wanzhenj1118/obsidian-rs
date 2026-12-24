@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <!-- macOS Big Sur / Tahoe style squircle background gradient -->
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22252F"/>
+      <stop offset="50%" stop-color="#14161D"/>
+      <stop offset="100%" stop-color="#0D0E13"/>
+    </linearGradient>
+
+    <!-- Subtle inner top radial sheen -->
+    <radialGradient id="topGlow" cx="50%" cy="22%" r="60%">
+      <stop offset="0%" stop-color="#7C8CF8" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#5B6BE0" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle warm rust accent glow bottom-right (nod to pure Rust) -->
+    <radialGradient id="rustGlow" cx="76%" cy="80%" r="48%">
+      <stop offset="0%" stop-color="#D97B4A" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Outer metallic bevel stroke -->
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.20"/>
+      <stop offset="40%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+    </linearGradient>
+
+    <!-- Obsidian-RS Crystal Facet Gradients -->
+    <linearGradient id="facetTopLeft" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#C7D2FE"/>
+      <stop offset="55%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
+    </linearGradient>
+    <linearGradient id="facetTopRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#A5B4FC"/>
+      <stop offset="60%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#3730A3"/>
+    </linearGradient>
+    <linearGradient id="facetBottomLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#312E81"/>
+    </linearGradient>
+    <linearGradient id="facetBottomRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4F46E5"/>
+      <stop offset="100%" stop-color="#1E1B4B"/>
+    </linearGradient>
+    <linearGradient id="facetCenter" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#E0E7FF" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0.90"/>
+    </linearGradient>
+
+    <!-- Rust-tinted sigma badge gradient -->
+    <linearGradient id="sigmaGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F6A26B"/>
+      <stop offset="100%" stop-color="#CE5A2C"/>
+    </linearGradient>
+
+    <filter id="crystalShadow" x="-20%" y="-20%" width="140%" height="145%">
+      <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+    <filter id="subtleShadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+
+  <!-- Rounded macOS icon canvas (with standard margin around 824px plate) -->
+  <rect x="100" y="100" width="824" height="824" rx="186" ry="186" fill="url(#bgGrad)"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" ry="186" fill="url(#topGlow)"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" ry="186" fill="url(#rustGlow)"/>
+  <rect x="101.5" y="101.5" width="821" height="821" rx="184.5" ry="184.5" fill="none" stroke="url(#rimGrad)" stroke-width="3"/>
+
+  <!-- Delicate geometric coordinate grid dots in background -->
+  <g fill="#FFFFFF" opacity="0.06">
+    <circle cx="240" cy="240" r="3"/><circle cx="320" cy="240" r="3"/><circle cx="704" cy="240" r="3"/><circle cx="784" cy="240" r="3"/>
+    <circle cx="240" cy="320" r="3"/><circle cx="784" cy="320" r="3"/>
+    <circle cx="240" cy="704" r="3"/><circle cx="784" cy="704" r="3"/>
+    <circle cx="240" cy="784" r="3"/><circle cx="320" cy="784" r="3"/>
+  </g>
+
+  <!-- Obsidian-RS Faceted Crystal -->
+  <g filter="url(#crystalShadow)" transform="translate(506, 504)">
+    <!-- Outer silhouette vertices matching app.rs crystal geometry -->
+    <!-- Top: (0, -245), RightUpper: (192, -48), RightLower: (118, 224), LeftLower: (-122, 224), LeftUpper: (-196, -24) -->
+    <!-- Facets converging at inner ridge point (-18, -12) -->
+    <polygon points="0,-245 -196,-24 -18,-12" fill="url(#facetTopLeft)"/>
+    <polygon points="0,-245 192,-48 -18,-12" fill="url(#facetTopRight)"/>
+    <polygon points="-196,-24 -122,224 -18,-12" fill="url(#facetBottomLeft)"/>
+    <polygon points="192,-48 118,224 -18,-12" fill="url(#facetBottomRight)"/>
+    <polygon points="-122,224 118,224 -18,-12" fill="#2A265F"/>
+
+    <!-- Center luminous highlight facet -->
+    <polygon points="0,-245 86,-66 -18,-12 -86,-78" fill="url(#facetCenter)" opacity="0.28"/>
+
+    <!-- Crisp facet ridges -->
+    <g stroke="#E0E7FF" stroke-opacity="0.48" stroke-width="2.5" stroke-linejoin="round" fill="none">
+      <line x1="0" y1="-245" x2="-18" y2="-12"/>
+      <line x1="-196" y1="-24" x2="-18" y2="-12"/>
+      <line x1="192" y1="-48" x2="-18" y2="-12"/>
+      <line x1="-122" y1="224" x2="-18" y2="-12"/>
+      <line x1="118" y1="224" x2="-18" y2="-12"/>
+    </g>
+
+    <!-- Crisp outer specular rim -->
+    <polygon points="0,-245 192,-48 118,224 -122,224 -196,-24"
+             fill="none" stroke="#E0E7FF" stroke-opacity="0.55" stroke-width="3.5" stroke-linejoin="round"/>
+
+    <!-- Crisp mathematical Σ etched into the crystal -->
+    <path d="M 52 -52 L 52 -82 L -58 -82 L 10 1 L -58 84 L 54 84 L 54 54"
+          fill="none" stroke="#FFFFFF" stroke-width="20" stroke-linecap="round" stroke-linejoin="round" opacity="0.97"/>
+  </g>
+
+  <!-- Pure-Rust subtle accent dot badge at lower right (minimal, refined) -->
+  <g filter="url(#subtleShadow)">
+    <circle cx="722" cy="722" r="74" fill="#181A22" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="3"/>
+    <circle cx="722" cy="722" r="64" fill="url(#sigmaGrad)" opacity="0.16"/>
+    <text x="722" y="746" text-anchor="middle"
+          font-family="SF Mono, Menlo, Helvetica Neue, sans-serif"
+          font-size="68" font-weight="700" fill="url(#sigmaGrad)" letter-spacing="-2">RS</text>
+  </g>
+</svg>
