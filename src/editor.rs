@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::output::IMEOutput;
 use egui::text::{CCursor, LayoutJob, TextFormat};
@@ -12,6 +12,7 @@ use egui::{
 };
 
 use crate::code_highlight::highlight_code_lines;
+use crate::config::MarkdownReadingState;
 use crate::document::{
     parse_callout_body, parse_inlines, parse_page_fragment, Block, BlockKind, CalloutBodyItem,
     CalloutFold, Document, InlineSpanKind, TableAlign,
@@ -182,6 +183,13 @@ pub struct LivePreviewEditor {
     callout_fold_overrides: HashMap<u64, bool>,
     copied_code_block: Option<(usize, Instant)>,
     card_buttons: Vec<CardButtonHit>,
+    current_top_line: usize,
+    current_block_frac: f32,
+    current_scroll_y_tracked: f32,
+    current_cursor_byte: usize,
+    pending_restore: Option<MarkdownReadingState>,
+    dirty_position: bool,
+    last_position_change: Instant,
 }
 
 impl Default for LivePreviewEditor {
@@ -209,6 +217,117 @@ impl LivePreviewEditor {
             callout_fold_overrides: HashMap::new(),
             copied_code_block: None,
             card_buttons: Vec::new(),
+            current_top_line: 0,
+            current_block_frac: 0.0,
+            current_scroll_y_tracked: 0.0,
+            current_cursor_byte: 0,
+            pending_restore: None,
+            dirty_position: false,
+            last_position_change: Instant::now(),
+        }
+    }
+
+    pub fn with_saved_state(doc: &mut Document, saved: Option<MarkdownReadingState>) -> Self {
+        let mut editor = Self::new();
+        if let Some(state) = saved {
+            let clamped_cursor = crate::document::clamp_char_boundary(
+                &doc.rope,
+                state.cursor_byte.min(doc.len_bytes()),
+            );
+            doc.cursor_byte = clamped_cursor;
+            doc.selection_anchor = None;
+            doc.preferred_x = None;
+
+            let max_line = doc.len_lines().saturating_sub(1);
+            let clamped_state = MarkdownReadingState {
+                top_line: state.top_line.min(max_line),
+                block_frac: state.block_frac.clamp(0.0, 0.99),
+                scroll_y: state.scroll_y.max(0.0),
+                cursor_byte: clamped_cursor,
+            };
+            editor.current_top_line = clamped_state.top_line;
+            editor.current_block_frac = clamped_state.block_frac;
+            editor.current_scroll_y_tracked = clamped_state.scroll_y;
+            editor.current_cursor_byte = clamped_cursor;
+            if clamped_state.top_line > 0
+                || clamped_state.block_frac > 0.001
+                || clamped_state.scroll_y > 1.0
+            {
+                editor.pending_restore = Some(clamped_state);
+            }
+        }
+        editor
+    }
+
+    pub fn reading_state(&self) -> MarkdownReadingState {
+        MarkdownReadingState {
+            top_line: self.current_top_line,
+            block_frac: self.current_block_frac.clamp(0.0, 0.99),
+            scroll_y: self.current_scroll_y_tracked.max(0.0),
+            cursor_byte: self.current_cursor_byte,
+        }
+    }
+
+    /// Returns `Some(state)` once ~600ms have elapsed since the last scroll/cursor change.
+    pub fn take_debounced_save(&mut self) -> Option<MarkdownReadingState> {
+        if self.dirty_position && self.last_position_change.elapsed().as_secs_f32() >= 0.6 {
+            self.dirty_position = false;
+            Some(self.reading_state())
+        } else {
+            None
+        }
+    }
+
+    fn mark_position_dirty(&mut self, ctx: &egui::Context) {
+        self.dirty_position = true;
+        self.last_position_change = Instant::now();
+        ctx.request_repaint_after(Duration::from_millis(650));
+    }
+
+    fn update_reading_position(
+        &mut self,
+        ctx: &egui::Context,
+        doc: &Document,
+        font_size: f32,
+        top_pad: f32,
+        allow_mark_dirty: bool,
+    ) {
+        let (new_top_line, new_block_frac) = if doc.blocks.is_empty() {
+            (0, 0.0)
+        } else {
+            let probe_y = self.scroll_y + 12.0;
+            let mut y = top_pad;
+            let mut found = (doc.blocks.last().unwrap().start_line, 0.0f32);
+            for (bi, block) in doc.blocks.iter().enumerate() {
+                let h = self
+                    .cached_heights
+                    .get(bi)
+                    .copied()
+                    .filter(|&h| h > 0.0)
+                    .unwrap_or_else(|| estimate_block_height(block, font_size));
+                if y + h > probe_y || bi + 1 == doc.blocks.len() {
+                    let frac = ((self.scroll_y - y) / h.max(1.0)).clamp(0.0, 0.99);
+                    found = (block.start_line, frac);
+                    break;
+                }
+                y += h;
+            }
+            found
+        };
+
+        let cur_cursor = doc.cursor_byte;
+        let changed = new_top_line != self.current_top_line
+            || (new_block_frac - self.current_block_frac).abs() > 0.005
+            || (self.scroll_y - self.current_scroll_y_tracked).abs() > 2.0
+            || cur_cursor != self.current_cursor_byte;
+        if changed {
+            self.current_top_line = new_top_line;
+            self.current_block_frac = new_block_frac;
+            self.current_scroll_y_tracked = self.scroll_y;
+            self.current_cursor_byte = cur_cursor;
+            if allow_mark_dirty {
+                self.mark_position_dirty(ctx);
+            }
         }
     }
 
@@ -222,6 +341,7 @@ impl LivePreviewEditor {
             doc.set_cursor(s, false);
         }
         doc.preferred_x = None;
+        self.pending_restore = None;
         self.need_scroll_to_cursor = true;
         self.scroll_cursor_to_top = true;
         self.request_focus_next = true;
@@ -238,6 +358,7 @@ impl LivePreviewEditor {
     pub fn jump_to_byte(&mut self, doc: &mut Document, byte_pos: usize) {
         doc.set_cursor(byte_pos, false);
         doc.preferred_x = None;
+        self.pending_restore = None;
         self.need_scroll_to_cursor = true;
         self.scroll_cursor_to_top = true;
         self.request_focus_next = true;
@@ -268,6 +389,7 @@ impl LivePreviewEditor {
             FormatKind::Quote => toggle_line_prefix(doc, "> "),
             FormatKind::BulletList => toggle_line_prefix(doc, "- "),
         }
+        self.pending_restore = None;
         self.need_scroll_to_cursor = true;
         self.request_focus_next = true;
     }
@@ -395,12 +517,53 @@ impl LivePreviewEditor {
             self.cached_heights = vec![0.0; doc.blocks.len()];
         }
 
+        // Apply pending exact reading position restore on first frame
+        let mut restored_this_frame = false;
+        let mut restore_refine: Option<(usize, f32)> = None;
+        if let Some(restore) = self.pending_restore.take() {
+            if viewport_rect.height() > 10.0 {
+                if doc.blocks.is_empty() {
+                    self.scroll_y = 0.0;
+                    self.current_top_line = 0;
+                    self.current_block_frac = 0.0;
+                    self.current_scroll_y_tracked = 0.0;
+                } else {
+                    let target_bi = doc
+                        .blocks
+                        .partition_point(|b| b.end_line <= restore.top_line)
+                        .min(doc.blocks.len() - 1);
+                    let frac = restore.block_frac.clamp(0.0, 0.99);
+                    let mut target_y = top_pad;
+                    for bi in 0..target_bi {
+                        target_y += if self.cached_heights[bi] > 0.0 {
+                            self.cached_heights[bi]
+                        } else {
+                            estimate_block_height(&doc.blocks[bi], font_size)
+                        };
+                    }
+                    let target_est_h = if self.cached_heights[target_bi] > 0.0 {
+                        self.cached_heights[target_bi]
+                    } else {
+                        estimate_block_height(&doc.blocks[target_bi], font_size)
+                    };
+                    self.scroll_y = target_y + frac * target_est_h;
+                    self.current_top_line = doc.blocks[target_bi].start_line;
+                    self.current_block_frac = frac;
+                    self.current_scroll_y_tracked = self.scroll_y;
+                    restore_refine = Some((target_bi, frac));
+                }
+                restored_this_frame = true;
+            } else {
+                self.pending_restore = Some(restore);
+            }
+        }
+
         // Smooth mouse wheel scrolling
         let scroll_delta = ui.input(|i| i.smooth_scroll_delta.y);
-        if viewport_rect.contains(
+        let wheel_scrolled = viewport_rect.contains(
             ui.input(|i| i.pointer.hover_pos().unwrap_or(Pos2::new(-1.0, -1.0))),
-        ) && scroll_delta.abs() > 0.01
-        {
+        ) && scroll_delta.abs() > 0.01;
+        if wheel_scrolled {
             self.scroll_y -= scroll_delta;
         }
 
@@ -455,6 +618,7 @@ impl LivePreviewEditor {
         let vis_bot = self.scroll_y + viewport_rect.height() + 400.0;
 
         let mut total_h_actual = top_pad;
+        let mut target_block_y_actual: Option<f32> = None;
 
         let block_count = doc.blocks.len();
         if block_count == 0 {
@@ -518,6 +682,10 @@ impl LivePreviewEditor {
                     &mut hover_pointer,
                 );
 
+                if restore_refine.is_some_and(|(target_bi, _)| target_bi == bi) {
+                    target_block_y_actual = Some(y);
+                }
+
                 self.cached_heights[bi] = block_h;
                 y += block_h;
                 total_h_actual += block_h;
@@ -528,6 +696,18 @@ impl LivePreviewEditor {
 
         // Re-clamp scroll after accurate block heights
         let max_scroll_actual = (total_h_actual - viewport_rect.height()).max(0.0);
+        if let Some((target_bi, frac)) = restore_refine {
+            if !wheel_scrolled && !self.need_scroll_to_cursor && !cursor_moved_by_key {
+                if let Some(actual_y) = target_block_y_actual {
+                    let actual_h = self.cached_heights[target_bi].max(1.0);
+                    let refined_y = (actual_y + frac * actual_h).clamp(0.0, max_scroll_actual);
+                    if (refined_y - self.scroll_y).abs() > 1.0 {
+                        self.scroll_y = refined_y;
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+        }
         if self.scroll_y > max_scroll_actual {
             self.scroll_y = max_scroll_actual;
         }
@@ -642,6 +822,16 @@ impl LivePreviewEditor {
         } else if response.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::Text);
         }
+
+        let user_changed_pos =
+            wheel_scrolled || scrollbar_hit || self.dragging_scrollbar || cursor_moved_by_key;
+        self.update_reading_position(
+            ui.ctx(),
+            doc,
+            font_size,
+            top_pad,
+            !restored_this_frame || user_changed_pos,
+        );
 
         let _ = cursor_moved_by_key;
         actions
@@ -7344,6 +7534,150 @@ mod tests {
             alt_actions
         );
         assert!(doc.cursor_byte < 30, "Alt+Click should move cursor into line 1");
+    }
+
+    #[test]
+    fn restores_markdown_reading_position_and_cursor_and_respects_jumps() {
+        let mut md = String::new();
+        for i in 1..=80 {
+            md.push_str(&format!(
+                "## Section {i}\n\nParagraph {i} with enough content to create a tall scrollable document for position memory testing.\n\n"
+            ));
+        }
+
+        let ctx = egui::Context::default();
+        let palette = ThemePalette::obsidian_night();
+        let macros = MacroRegistry::default();
+        let mut math_renderer = MathRenderer::new();
+        let editor_id = egui::Id::unique("md_pos_memory_test");
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
+
+        // 1. Scroll down and move cursor, verify reading_state captures non-zero position
+        let mut doc = Document::new(&md);
+        let mut editor = LivePreviewEditor::new();
+        for _ in 0..2 {
+            run_editor_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    ..Default::default()
+                },
+                &mut editor,
+                &mut doc,
+                &mut math_renderer,
+                &macros,
+                &palette,
+                editor_id,
+            );
+        }
+
+        let target_byte = doc.find_heading_byte("Section 30").expect("Section 30 exists");
+        editor.jump_to_byte(&mut doc, target_byte);
+        for _ in 0..3 {
+            run_editor_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    ..Default::default()
+                },
+                &mut editor,
+                &mut doc,
+                &mut math_renderer,
+                &macros,
+                &palette,
+                editor_id,
+            );
+        }
+        let saved = editor.reading_state();
+        assert!(saved.top_line > 50, "expected top_line past Section 30 area, got {}", saved.top_line);
+        assert!(saved.scroll_y > 500.0, "expected positive scroll_y, got {}", saved.scroll_y);
+        assert_eq!(saved.cursor_byte, target_byte);
+        assert!(!saved.is_initial());
+
+        // 2. Reopen in a fresh editor with saved state; verify restoration does NOT mark dirty
+        let mut reopened_doc = Document::new(&md);
+        let mut reopened_editor = LivePreviewEditor::with_saved_state(&mut reopened_doc, Some(saved.clone()));
+        // Before any frame renders, reading_state must still preserve exact saved values
+        assert_eq!(reopened_editor.reading_state().top_line, saved.top_line);
+        assert_eq!(reopened_editor.reading_state().cursor_byte, saved.cursor_byte);
+
+        for _ in 0..2 {
+            run_editor_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    ..Default::default()
+                },
+                &mut reopened_editor,
+                &mut reopened_doc,
+                &mut math_renderer,
+                &macros,
+                &palette,
+                editor_id,
+            );
+        }
+        assert_eq!(reopened_doc.cursor_byte, target_byte, "cursor_byte must be restored");
+        assert!(
+            reopened_editor.scroll_y > 500.0,
+            "scroll_y must restore near saved section, got {}",
+            reopened_editor.scroll_y
+        );
+        assert!(
+            reopened_editor.reading_state().top_line.abs_diff(saved.top_line) <= 2,
+            "top_line should match saved {}, got {}",
+            saved.top_line,
+            reopened_editor.reading_state().top_line
+        );
+        assert!(
+            !reopened_editor.dirty_position,
+            "merely restoring position should not mark position dirty"
+        );
+
+        // 3. Explicit jump immediately after open must override pending_restore
+        let mut jump_doc = Document::new(&md);
+        let mut jump_editor = LivePreviewEditor::with_saved_state(&mut jump_doc, Some(saved));
+        jump_editor.jump_to_byte(&mut jump_doc, 0);
+        for _ in 0..2 {
+            run_editor_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    ..Default::default()
+                },
+                &mut jump_editor,
+                &mut jump_doc,
+                &mut math_renderer,
+                &macros,
+                &palette,
+                editor_id,
+            );
+        }
+        assert_eq!(jump_doc.cursor_byte, 0);
+        assert!(
+            jump_editor.scroll_y < 100.0,
+            "explicit jump to top must override restored scroll, got {}",
+            jump_editor.scroll_y
+        );
+    }
+
+    #[test]
+    fn restores_clamped_state_when_markdown_file_shortens() {
+        let short_md = "# Title\n\nJust one short line.\n";
+        let stale_saved = MarkdownReadingState {
+            top_line: 999,
+            block_frac: 0.75,
+            scroll_y: 12000.0,
+            cursor_byte: 99999,
+        };
+        let mut doc = Document::new(short_md);
+        let editor = LivePreviewEditor::with_saved_state(&mut doc, Some(stale_saved));
+        assert_eq!(doc.cursor_byte, doc.len_bytes());
+        assert!(editor.reading_state().top_line < doc.len_lines());
+        assert!(editor.reading_state().cursor_byte == doc.len_bytes());
     }
 }
 

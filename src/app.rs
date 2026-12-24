@@ -7,10 +7,10 @@ use egui::{
     Sense, Stroke, StrokeKind, Vec2,
 };
 
-use crate::config::{AppConfig, PdfReadingState};
+use crate::config::{AppConfig, MarkdownReadingState, PdfReadingState};
 use crate::document::{BlockKind, Document, InlineSpanKind};
 use crate::editor::{EditorAction, EditorFonts, FormatKind, LivePreviewEditor};
-use crate::file_tree::{FileTree, TreeAction};
+use crate::file_tree::{can_move_into_dir, DraggedTreeItem, FileTree, TreeAction};
 use crate::icons::{icon_button, paint_icon, Icon};
 use crate::macros::{vault_macros_path, MacroRegistry};
 use crate::math_renderer::MathRenderer;
@@ -42,18 +42,24 @@ struct EditorTab {
 }
 
 impl EditorTab {
-    fn from_markdown(path: PathBuf, content: &str) -> Self {
+    fn from_markdown(
+        path: PathBuf,
+        content: &str,
+        saved: Option<MarkdownReadingState>,
+    ) -> Self {
         let title = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("未命名")
             .to_string();
+        let mut doc = Document::new(content);
+        let editor = LivePreviewEditor::with_saved_state(&mut doc, saved);
         Self {
             path,
             title,
             content: TabContent::Markdown {
-                doc: Document::new(content),
-                editor: LivePreviewEditor::new(),
+                doc,
+                editor,
                 external_conflict: false,
             },
         }
@@ -398,6 +404,10 @@ impl ObsidianApp {
     }
 
     fn open_file(&mut self, path: PathBuf) {
+        self.open_file_impl(path, true);
+    }
+
+    fn open_file_impl(&mut self, path: PathBuf, show_restore_toast: bool) {
         let canonical = std::fs::canonicalize(&path).unwrap_or(path);
         if let Some(idx) = self.tabs.iter().position(|t| t.path == canonical) {
             self.active_tab_idx = idx;
@@ -415,7 +425,7 @@ impl ObsidianApp {
             };
             self.tabs.push(tab);
             self.active_tab_idx = self.tabs.len() - 1;
-            if restored_page > 0 && restored_page < page_count {
+            if show_restore_toast && restored_page > 0 && restored_page < page_count {
                 self.set_toast(format!("已恢复至第 {} / {} 页", restored_page + 1, page_count));
             }
             self.save_config();
@@ -425,9 +435,18 @@ impl ObsidianApp {
             self.set_toast("无法读取文件");
             return;
         };
-        let tab = EditorTab::from_markdown(canonical, &content);
+        let saved = self.config.markdown_positions.get(&canonical).cloned();
+        let restored_top_line = saved.as_ref().map(|s| s.top_line).unwrap_or(0);
+        let tab = EditorTab::from_markdown(canonical, &content, saved);
+        let line_count = match &tab.content {
+            TabContent::Markdown { doc, .. } => doc.len_lines(),
+            _ => 0,
+        };
         self.tabs.push(tab);
         self.active_tab_idx = self.tabs.len() - 1;
+        if show_restore_toast && restored_top_line > 0 && restored_top_line < line_count {
+            self.set_toast(format!("已恢复至第 {} 行", restored_top_line + 1));
+        }
         self.focus_active_editor();
         self.save_config();
     }
@@ -591,7 +610,7 @@ impl ObsidianApp {
                 return;
             }
 
-            self.open_file(resolved_canon.clone());
+            self.open_file_impl(resolved_canon.clone(), !has_hash);
             if has_hash {
                 if is_pdf_path(&resolved_canon) {
                     if let Some(p1) = parse_pdf_page_anchor(&frag) {
@@ -726,10 +745,22 @@ impl ObsidianApp {
             self.pending_close_tab = Some(idx);
             return;
         }
-        if let TabContent::Pdf { viewer } = &tab.content {
-            self.config
-                .pdf_positions
-                .insert(tab.path.clone(), viewer.reading_state());
+        match &tab.content {
+            TabContent::Pdf { viewer } => {
+                self.config
+                    .pdf_positions
+                    .insert(tab.path.clone(), viewer.reading_state());
+            }
+            TabContent::Markdown { editor, .. } => {
+                let state = editor.reading_state();
+                if state.is_initial() {
+                    self.config.markdown_positions.remove(&tab.path);
+                } else {
+                    self.config
+                        .markdown_positions
+                        .insert(tab.path.clone(), state);
+                }
+            }
         }
         self.tabs.remove(idx);
         if self.active_tab_idx >= self.tabs.len() && !self.tabs.is_empty() {
@@ -1025,6 +1056,16 @@ impl ObsidianApp {
                 TreeAction::Rename { old, new } => {
                     if std::fs::rename(&old, &new).is_ok() {
                         let new_canon = std::fs::canonicalize(&new).unwrap_or(new);
+                        if let Some(state) = self.config.markdown_positions.remove(&old) {
+                            self.config
+                                .markdown_positions
+                                .insert(new_canon.clone(), state);
+                        }
+                        if let Some(state) = self.config.pdf_positions.remove(&old) {
+                            self.config
+                                .pdf_positions
+                                .insert(new_canon.clone(), state);
+                        }
                         for tab in &mut self.tabs {
                             if tab.path == old {
                                 tab.path = new_canon.clone();
@@ -1039,6 +1080,105 @@ impl ObsidianApp {
                         self.save_config();
                     }
                 }
+                TreeAction::Move { src, target_dir } => {
+                    if !can_move_into_dir(&src, &target_dir, src.is_dir()) {
+                        continue;
+                    }
+                    let Some(name) = src.file_name() else {
+                        continue;
+                    };
+                    let dest = target_dir.join(name);
+                    if dest.exists() {
+                        self.set_toast(format!(
+                            "目标文件夹已存在同名项：{}",
+                            name.to_string_lossy()
+                        ));
+                        continue;
+                    }
+                    match std::fs::rename(&src, &dest) {
+                        Ok(()) => {
+                            let dest_canon = std::fs::canonicalize(&dest).unwrap_or(dest);
+                            rewrite_path_map(&mut self.config.markdown_positions, &src, &dest_canon);
+                            rewrite_path_map(&mut self.config.pdf_positions, &src, &dest_canon);
+                            let old_expanded: Vec<PathBuf> =
+                                self.file_tree.expanded.drain().collect();
+                            for p in old_expanded {
+                                let updated =
+                                    rewrite_moved_path(&p, &src, &dest_canon).unwrap_or(p);
+                                self.file_tree.expanded.insert(updated);
+                            }
+                            for tab in &mut self.tabs {
+                                if let Some(updated) =
+                                    rewrite_moved_path(&tab.path, &src, &dest_canon)
+                                {
+                                    tab.path = updated;
+                                }
+                            }
+                            self.file_tree.expanded.insert(target_dir.clone());
+                            self.file_tree.refresh();
+                            self.fulltext_dirty = true;
+                            self.save_config();
+                            let folder_name =
+                                target_dir_label(&target_dir, self.vault_root.as_deref());
+                            self.set_toast(format!(
+                                "已将 {} 移动到 {}",
+                                name.to_string_lossy(),
+                                folder_name
+                            ));
+                        }
+                        Err(e) => {
+                            self.set_toast(format!("移动失败: {e}"));
+                        }
+                    }
+                }
+                TreeAction::ImportExternalFiles { paths, target_dir } => {
+                    let mut imported = 0usize;
+                    let mut last_err: Option<String> = None;
+                    let mut skipped_exists: Option<String> = None;
+                    let mut skipped_same = false;
+                    for src in paths {
+                        if !src.exists() {
+                            continue;
+                        }
+                        let Some(name) = src.file_name() else {
+                            continue;
+                        };
+                        let dest = target_dir.join(name);
+                        if src.is_file() {
+                            let src_canon =
+                                std::fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
+                            if dest.exists() {
+                                let dest_canon =
+                                    std::fs::canonicalize(&dest).unwrap_or_else(|_| dest.clone());
+                                if src_canon == dest_canon {
+                                    skipped_same = true;
+                                } else {
+                                    skipped_exists = Some(name.to_string_lossy().to_string());
+                                }
+                                continue;
+                            }
+                            match std::fs::copy(&src, &dest) {
+                                Ok(_) => imported += 1,
+                                Err(e) => last_err = Some(e.to_string()),
+                            }
+                        } else if src.is_dir() {
+                            last_err = Some("暂不支持拖入外部文件夹".to_string());
+                        }
+                    }
+                    if imported > 0 {
+                        self.file_tree.expanded.insert(target_dir.clone());
+                        self.file_tree.refresh();
+                        self.fulltext_dirty = true;
+                        let folder_name = target_dir_label(&target_dir, self.vault_root.as_deref());
+                        self.set_toast(format!("已导入 {imported} 个文件到 {folder_name}"));
+                    } else if let Some(err) = last_err {
+                        self.set_toast(format!("导入失败: {err}"));
+                    } else if let Some(name) = skipped_exists {
+                        self.set_toast(format!("目标文件夹已存在同名文件：{name}"));
+                    } else if skipped_same {
+                        self.set_toast("文件已在目标文件夹中");
+                    }
+                }
                 TreeAction::Delete(p) => {
                     let ok = if p.is_dir() {
                         std::fs::remove_dir_all(&p).is_ok()
@@ -1046,6 +1186,12 @@ impl ObsidianApp {
                         std::fs::remove_file(&p).is_ok()
                     };
                     if ok {
+                        self.config
+                            .markdown_positions
+                            .retain(|path, _| !path.starts_with(&p));
+                        self.config
+                            .pdf_positions
+                            .retain(|path, _| !path.starts_with(&p));
                         self.tabs.retain(|t| !t.path.starts_with(&p));
                         if self.active_tab_idx >= self.tabs.len() && !self.tabs.is_empty() {
                             self.active_tab_idx = self.tabs.len() - 1;
@@ -1069,18 +1215,30 @@ impl ObsidianApp {
         }
     }
 
-    fn sync_pdf_positions_into_config(&mut self) {
+    fn sync_reading_positions_into_config(&mut self) {
         for tab in &self.tabs {
-            if let TabContent::Pdf { viewer } = &tab.content {
-                self.config
-                    .pdf_positions
-                    .insert(tab.path.clone(), viewer.reading_state());
+            match &tab.content {
+                TabContent::Pdf { viewer } => {
+                    self.config
+                        .pdf_positions
+                        .insert(tab.path.clone(), viewer.reading_state());
+                }
+                TabContent::Markdown { editor, .. } => {
+                    let state = editor.reading_state();
+                    if state.is_initial() {
+                        self.config.markdown_positions.remove(&tab.path);
+                    } else {
+                        self.config
+                            .markdown_positions
+                            .insert(tab.path.clone(), state);
+                    }
+                }
             }
         }
     }
 
     fn save_config(&mut self) {
-        self.sync_pdf_positions_into_config();
+        self.sync_reading_positions_into_config();
         self.config.open_tabs = self.tabs.iter().map(|t| t.path.clone()).collect();
         self.config.active_tab = self.tabs.get(self.active_tab_idx).map(|t| t.path.clone());
         self.config.save();
@@ -1334,8 +1492,16 @@ impl ObsidianApp {
             .fill(palette.bg_tabbar)
             .inner_margin(Margin::symmetric(10, 0));
 
+        let mut open_from_drop: Vec<PathBuf> = Vec::new();
+        let mut rejected_dir_drop = false;
+
         frame.show(ui, |ui| {
             ui.set_height(tab_h);
+            let row_rect = ui.max_rect();
+            let mut tabs_content_right = row_rect.left();
+            let mut scroll_inner_right = row_rect.left();
+            let mut right_controls_left = row_rect.right();
+
             ui.horizontal_centered(|ui| {
                 if self.config.zen_mode {
                     let exit_btn = egui::Button::new(
@@ -1363,7 +1529,7 @@ impl ObsidianApp {
                 let right_controls_w = 224.0;
                 let tabs_avail = (ui.available_width() - right_controls_w).max(120.0);
 
-                egui::ScrollArea::horizontal()
+                let scroll_out = egui::ScrollArea::horizontal()
                     .id_salt("tabs_scroll")
                     .max_width(tabs_avail)
                     .show(ui, |ui| {
@@ -1487,7 +1653,7 @@ impl ObsidianApp {
                                 }
                             }
 
-                            if icon_button(
+                            let plus_resp = icon_button(
                                 ui,
                                 Icon::Plus,
                                 26.0,
@@ -1498,13 +1664,14 @@ impl ObsidianApp {
                                 palette.bg_tab_hover,
                                 palette.accent_soft,
                                 "新建笔记 (Cmd+N)",
-                            )
-                            .clicked()
-                            {
+                            );
+                            tabs_content_right = plus_resp.rect.right();
+                            if plus_resp.clicked() {
                                 self.create_new_note_auto();
                             }
                         });
                     });
+                scroll_inner_right = scroll_out.inner_rect.right();
 
                 if let Some(i) = switch_to {
                     self.active_tab_idx = i;
@@ -1629,6 +1796,7 @@ impl ObsidianApp {
                     if seg_resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
+                    right_controls_left = seg_resp.rect.left() - 8.0;
                     if seg_resp
                         .on_hover_text("切换 Live Preview / 纯源码模式 (Cmd+E)")
                         .clicked()
@@ -1655,7 +1823,90 @@ impl ObsidianApp {
                     }
                 });
             });
+
+            // Empty tab bar area acts as a drop zone to directly open dragged files
+            let empty_left = (tabs_content_right + 8.0).min(scroll_inner_right);
+            let empty_right = right_controls_left.max(empty_left);
+            let empty_rect = Rect::from_min_max(
+                Pos2::new(empty_left, row_rect.top() + 5.0),
+                Pos2::new(empty_right, row_rect.bottom() - 5.0),
+            );
+            if empty_rect.width() >= 20.0 {
+                let internal_drag = egui::DragAndDrop::payload::<DraggedTreeItem>(ui.ctx());
+                let internal_openable = internal_drag.as_ref().is_some_and(|it| !it.is_dir);
+                let ext_hovering = ui.input(|i| !i.raw.hovered_files.is_empty());
+                let ext_dropped: Vec<PathBuf> = ui.input(|i| {
+                    i.raw
+                        .dropped_files
+                        .iter()
+                        .map(|f| f.path().to_path_buf())
+                        .collect()
+                });
+                let ptr_pos = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()));
+                let ptr_in_empty = ptr_pos.is_some_and(|p| empty_rect.contains(p));
+                let pointer_released = ui.input(|i| i.pointer.any_released());
+
+                if internal_openable || ext_hovering {
+                    let (fill, stroke, text_col, hint) = if ptr_in_empty {
+                        (
+                            palette.accent_soft,
+                            Stroke::new(1.5, palette.accent),
+                            palette.heading,
+                            "松开以打开",
+                        )
+                    } else {
+                        (
+                            palette.accent_soft.gamma_multiply(0.32),
+                            Stroke::new(1.0, palette.accent.gamma_multiply(0.45)),
+                            palette.text_muted,
+                            "拖至此处打开",
+                        )
+                    };
+                    ui.painter()
+                        .rect_filled(empty_rect, CornerRadius::same(7), fill);
+                    ui.painter().rect_stroke(
+                        empty_rect,
+                        CornerRadius::same(7),
+                        stroke,
+                        StrokeKind::Inside,
+                    );
+                    if empty_rect.width() >= 92.0 {
+                        ui.painter().text(
+                            empty_rect.center(),
+                            Align2::CENTER_CENTER,
+                            hint,
+                            FontId::proportional(11.5),
+                            text_col,
+                        );
+                    }
+                }
+
+                if ptr_in_empty && internal_openable && pointer_released {
+                    if let Some(item) = egui::DragAndDrop::take_payload::<DraggedTreeItem>(ui.ctx())
+                    {
+                        if !item.is_dir {
+                            open_from_drop.push(item.path.clone());
+                        }
+                    }
+                }
+                if ptr_in_empty && !ext_dropped.is_empty() {
+                    for p in ext_dropped {
+                        if p.is_file() {
+                            open_from_drop.push(p);
+                        } else if p.is_dir() {
+                            rejected_dir_drop = true;
+                        }
+                    }
+                }
+            }
         });
+
+        for path in open_from_drop {
+            self.open_file(path);
+        }
+        if rejected_dir_drop {
+            self.set_toast("文件夹无法作为标签页打开");
+        }
 
         let rect = ui.min_rect();
         ui.painter().line_segment(
@@ -2421,7 +2672,7 @@ impl ObsidianApp {
                 });
 
             if let Some((path, byte_pos, _frag)) = open_hit {
-                self.open_file(path);
+                self.open_file_impl(path, false);
                 if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
                     if let TabContent::Markdown { doc, editor, .. } = &mut tab.content {
                         editor.jump_to_byte(doc, byte_pos);
@@ -3786,6 +4037,7 @@ impl eframe::App for ObsidianApp {
             || self.pending_close_tab.is_some();
 
         let mut pdf_state_to_persist: Option<(PathBuf, PdfReadingState)> = None;
+        let mut markdown_state_to_persist: Option<(PathBuf, MarkdownReadingState)> = None;
         let mut copy_req: Option<(String, String)> = None;
         let vault_root_clone = self.vault_root.clone();
 
@@ -3901,6 +4153,9 @@ impl eframe::App for ObsidianApp {
                                     editor_id,
                                     &mut extra,
                                 );
+                                if let Some(state) = editor.take_debounced_save() {
+                                    markdown_state_to_persist = Some((tab_path.clone(), state));
+                                }
                                 for act in actions {
                                     match act {
                                         EditorAction::OpenLink {
@@ -3983,8 +4238,20 @@ impl eframe::App for ObsidianApp {
                 }
             });
 
+        let mut config_dirty = false;
         if let Some((pdf_path, state)) = pdf_state_to_persist {
             self.config.pdf_positions.insert(pdf_path, state);
+            config_dirty = true;
+        }
+        if let Some((md_path, state)) = markdown_state_to_persist {
+            if state.is_initial() {
+                self.config.markdown_positions.remove(&md_path);
+            } else {
+                self.config.markdown_positions.insert(md_path, state);
+            }
+            config_dirty = true;
+        }
+        if config_dirty {
             self.config.save();
         }
         if do_save_active {
@@ -4003,6 +4270,7 @@ impl eframe::App for ObsidianApp {
         self.render_macros_modal(&ctx);
         self.render_export_pdf_modal(&ctx);
         self.render_close_confirm_modal(&ctx);
+        self.render_drag_preview(&ctx);
 
         if !self.perf_logged {
             self.perf_logged = true;
@@ -4041,6 +4309,53 @@ fn parse_pdf_page_anchor(frag: &str) -> Option<usize> {
 }
 
 impl ObsidianApp {
+    fn render_drag_preview(&self, ctx: &egui::Context) {
+        let Some(item) = egui::DragAndDrop::payload::<DraggedTreeItem>(ctx) else {
+            return;
+        };
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()))
+        else {
+            return;
+        };
+        let palette = &self.palette;
+        let display_name = if !item.is_dir {
+            item.name.strip_suffix(".md").unwrap_or(&item.name)
+        } else {
+            &item.name
+        };
+        let icon = if item.is_dir {
+            Icon::FolderClosed
+        } else if is_pdf_path(&item.path) {
+            Icon::Pdf
+        } else {
+            Icon::File
+        };
+        egui::Area::new(egui::Id::unique("tree_drag_preview"))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .fixed_pos(pos + Vec2::new(14.0, 12.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(palette.bg_elevated)
+                    .stroke(Stroke::new(1.2, palette.accent))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(9, 5))
+                    .shadow(palette.popup_shadow())
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(12.5), Sense::hover());
+                            paint_icon(ui.painter(), ir, icon, palette.accent);
+                            ui.label(
+                                RichText::new(display_name)
+                                    .size(12.0)
+                                    .color(palette.heading),
+                            );
+                        });
+                    });
+            });
+    }
+
     fn insert_snippet_at_cursor(&mut self, snippet: &str) {
         if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
             if let TabContent::Markdown { doc, editor, .. } = &mut tab.content {
@@ -4266,7 +4581,7 @@ impl ObsidianApp {
             });
 
         if let Some((path, s, e)) = jump_target {
-            self.open_file(path);
+            self.open_file_impl(path, false);
             if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
                 if let TabContent::Markdown { doc, editor, .. } = &mut tab.content {
                     editor.jump_to_range(doc, s, e);
@@ -4545,5 +4860,99 @@ impl ObsidianApp {
             self.show_export_pdf_modal = false;
             self.focus_active_editor();
         }
+    }
+}
+
+fn rewrite_moved_path(path: &Path, old_prefix: &Path, new_prefix: &Path) -> Option<PathBuf> {
+    let rel = path.strip_prefix(old_prefix).ok()?;
+    if rel.as_os_str().is_empty() {
+        Some(new_prefix.to_path_buf())
+    } else {
+        Some(new_prefix.join(rel))
+    }
+}
+
+fn rewrite_path_map<T>(map: &mut HashMap<PathBuf, T>, old_prefix: &Path, new_prefix: &Path) {
+    let keys: Vec<PathBuf> = map
+        .keys()
+        .filter(|k| k.starts_with(old_prefix))
+        .cloned()
+        .collect();
+    for old_key in keys {
+        if let (Some(val), Some(new_key)) = (
+            map.remove(&old_key),
+            rewrite_moved_path(&old_key, old_prefix, new_prefix),
+        ) {
+            map.insert(new_key, val);
+        }
+    }
+}
+
+fn target_dir_label(target_dir: &Path, vault_root: Option<&Path>) -> String {
+    if vault_root == Some(target_dir) {
+        "根目录".to_string()
+    } else {
+        target_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("文件夹")
+            .to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_moved_file_and_folder_reading_positions() {
+        let mut map: HashMap<PathBuf, MarkdownReadingState> = HashMap::new();
+        map.insert(
+            PathBuf::from("/vault/a/note.md"),
+            MarkdownReadingState {
+                top_line: 12,
+                block_frac: 0.4,
+                scroll_y: 300.0,
+                cursor_byte: 88,
+            },
+        );
+        map.insert(
+            PathBuf::from("/vault/a/sub/deep.md"),
+            MarkdownReadingState {
+                top_line: 40,
+                block_frac: 0.2,
+                scroll_y: 900.0,
+                cursor_byte: 256,
+            },
+        );
+        map.insert(
+            PathBuf::from("/vault/other.md"),
+            MarkdownReadingState {
+                top_line: 3,
+                block_frac: 0.0,
+                scroll_y: 50.0,
+                cursor_byte: 10,
+            },
+        );
+
+        rewrite_path_map(
+            &mut map,
+            Path::new("/vault/a"),
+            Path::new("/vault/b/a"),
+        );
+
+        assert!(!map.contains_key(Path::new("/vault/a/note.md")));
+        assert!(!map.contains_key(Path::new("/vault/a/sub/deep.md")));
+        assert_eq!(map[Path::new("/vault/b/a/note.md")].top_line, 12);
+        assert_eq!(map[Path::new("/vault/b/a/sub/deep.md")].top_line, 40);
+        assert_eq!(map[Path::new("/vault/other.md")].top_line, 3);
+        assert_eq!(
+            target_dir_label(Path::new("/vault"), Some(Path::new("/vault"))),
+            "根目录"
+        );
+        assert_eq!(
+            target_dir_label(Path::new("/vault/docs"), Some(Path::new("/vault"))),
+            "docs"
+        );
     }
 }

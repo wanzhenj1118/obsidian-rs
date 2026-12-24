@@ -28,15 +28,48 @@ pub struct FileTree {
 }
 
 #[derive(Debug, Clone)]
+pub struct DraggedTreeItem {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone)]
 pub enum TreeAction {
     OpenFile(PathBuf),
     CreateFile(PathBuf),
     CreateFolder(PathBuf),
     Rename { old: PathBuf, new: PathBuf },
+    Move { src: PathBuf, target_dir: PathBuf },
+    ImportExternalFiles { paths: Vec<PathBuf>, target_dir: PathBuf },
     Delete(PathBuf),
     RevealInFinder(PathBuf),
     OpenVaultPicker,
     OpenMacrosEditor,
+}
+
+/// Returns whether `src` can be moved into `target_dir`.
+pub fn can_move_into_dir(src: &Path, target_dir: &Path, is_dir: bool) -> bool {
+    if src == target_dir {
+        return false;
+    }
+    if src.parent() == Some(target_dir) {
+        return false;
+    }
+    if is_dir && target_dir.starts_with(src) {
+        return false;
+    }
+    true
+}
+
+struct DragContext {
+    ptr_pos: Option<Pos2>,
+    internal_drag: Option<std::sync::Arc<DraggedTreeItem>>,
+    external_hovering: bool,
+    external_dropped: Vec<PathBuf>,
+    pointer_released: bool,
+    over_any_node: bool,
+    drop_consumed: bool,
 }
 
 impl Default for FileTree {
@@ -147,8 +180,8 @@ impl FileTree {
     ) -> Vec<TreeAction> {
         let mut actions = Vec::new();
 
-        // Vault header
-        ui.horizontal(|ui| {
+        // Vault header (also acts as a drop target to move files back to vault root)
+        let header_resp = ui.horizontal(|ui| {
             let avail_w = ui.available_width();
             let actions_w = 88.0;
             let name_w = (avail_w - actions_w).max(40.0);
@@ -248,6 +281,69 @@ impl FileTree {
                 }
             });
         });
+        let header_rect = header_resp.response.rect;
+
+        let mut drag_ctx = DragContext {
+            ptr_pos: ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos())),
+            internal_drag: egui::DragAndDrop::payload::<DraggedTreeItem>(ui.ctx()),
+            external_hovering: ui.input(|i| !i.raw.hovered_files.is_empty()),
+            external_dropped: ui.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .collect()
+            }),
+            pointer_released: ui.input(|i| i.pointer.any_released()),
+            over_any_node: false,
+            drop_consumed: false,
+        };
+
+        if let Some(root) = self.root.clone() {
+            let over_header = drag_ctx
+                .ptr_pos
+                .is_some_and(|p| header_rect.contains(p));
+            let valid_internal = over_header
+                && drag_ctx
+                    .internal_drag
+                    .as_ref()
+                    .is_some_and(|it| can_move_into_dir(&it.path, &root, it.is_dir));
+            let valid_external =
+                over_header && (drag_ctx.external_hovering || !drag_ctx.external_dropped.is_empty());
+
+            if valid_internal || (over_header && drag_ctx.external_hovering) {
+                ui.painter().rect_filled(
+                    header_rect.expand2(Vec2::new(2.0, 1.0)),
+                    CornerRadius::same(6),
+                    palette.accent_soft,
+                );
+                ui.painter().rect_stroke(
+                    header_rect.expand2(Vec2::new(2.0, 1.0)),
+                    CornerRadius::same(6),
+                    Stroke::new(1.5, palette.accent),
+                    StrokeKind::Inside,
+                );
+            }
+            if valid_internal && drag_ctx.pointer_released {
+                if let Some(item) = egui::DragAndDrop::take_payload::<DraggedTreeItem>(ui.ctx()) {
+                    if can_move_into_dir(&item.path, &root, item.is_dir) {
+                        actions.push(TreeAction::Move {
+                            src: item.path.clone(),
+                            target_dir: root.clone(),
+                        });
+                        drag_ctx.internal_drag = None;
+                        drag_ctx.drop_consumed = true;
+                    }
+                }
+            } else if valid_external && !drag_ctx.external_dropped.is_empty() {
+                let paths = std::mem::take(&mut drag_ctx.external_dropped);
+                actions.push(TreeAction::ImportExternalFiles {
+                    paths,
+                    target_dir: root,
+                });
+                drag_ctx.drop_consumed = true;
+            }
+        }
 
         ui.add_space(6.0);
 
@@ -331,7 +427,8 @@ impl FileTree {
 
         // Scrollable tree
         let scroll_h = (ui.available_height() - 48.0).max(40.0);
-        egui::ScrollArea::vertical()
+        let mut content_bottom = 0.0f32;
+        let scroll_out = egui::ScrollArea::vertical()
             .id_salt("file_tree_scroll")
             .max_height(scroll_h)
             .auto_shrink([false, false])
@@ -358,11 +455,81 @@ impl FileTree {
                             palette,
                             active_file,
                             dirty_files,
+                            &mut drag_ctx,
                             &mut actions,
                         );
                     }
                 }
+                content_bottom = ui.cursor().top();
+                // Trailing space so users can always drop a file below the last row to move to root
+                ui.allocate_space(Vec2::new(ui.available_width(), 32.0));
             });
+
+        // Empty area drop target inside the file tree -> move/import into vault root
+        if let Some(root) = self.root.clone() {
+            let scroll_rect = scroll_out.inner_rect;
+            let over_empty_scroll = !drag_ctx.drop_consumed
+                && !drag_ctx.over_any_node
+                && drag_ctx.ptr_pos.is_some_and(|p| scroll_rect.contains(p));
+            let valid_internal = over_empty_scroll
+                && drag_ctx
+                    .internal_drag
+                    .as_ref()
+                    .is_some_and(|it| can_move_into_dir(&it.path, &root, it.is_dir));
+            let valid_external = over_empty_scroll
+                && (drag_ctx.external_hovering || !drag_ctx.external_dropped.is_empty());
+
+            if valid_internal || (over_empty_scroll && drag_ctx.external_hovering) {
+                let zone_top = content_bottom.clamp(scroll_rect.top(), scroll_rect.bottom());
+                let highlight_rect = if scroll_rect.bottom() - zone_top >= 28.0 {
+                    Rect::from_min_max(Pos2::new(scroll_rect.left(), zone_top + 2.0), scroll_rect.max)
+                } else {
+                    scroll_rect
+                };
+                let painter = ui.painter_at(scroll_rect);
+                painter.rect_filled(
+                    highlight_rect,
+                    CornerRadius::same(7),
+                    palette.accent_soft.gamma_multiply(0.45),
+                );
+                painter.rect_stroke(
+                    highlight_rect,
+                    CornerRadius::same(7),
+                    Stroke::new(1.5, palette.accent.gamma_multiply(0.85)),
+                    StrokeKind::Inside,
+                );
+                if highlight_rect.height() >= 36.0 {
+                    let hint = if drag_ctx.external_hovering {
+                        "松开以导入到根目录"
+                    } else {
+                        "松开以移动到根目录"
+                    };
+                    painter.text(
+                        highlight_rect.center(),
+                        Align2::CENTER_CENTER,
+                        hint,
+                        FontId::proportional(11.5),
+                        palette.accent,
+                    );
+                }
+            }
+            if valid_internal && drag_ctx.pointer_released {
+                if let Some(item) = egui::DragAndDrop::take_payload::<DraggedTreeItem>(ui.ctx()) {
+                    if can_move_into_dir(&item.path, &root, item.is_dir) {
+                        actions.push(TreeAction::Move {
+                            src: item.path.clone(),
+                            target_dir: root,
+                        });
+                    }
+                }
+            } else if valid_external && !drag_ctx.external_dropped.is_empty() {
+                let paths = std::mem::take(&mut drag_ctx.external_dropped);
+                actions.push(TreeAction::ImportExternalFiles {
+                    paths,
+                    target_dir: root,
+                });
+            }
+        }
 
         // Bottom macros card
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -503,6 +670,7 @@ impl FileTree {
         palette: &ThemePalette,
         active_file: Option<&Path>,
         dirty_files: &HashSet<PathBuf>,
+        drag_ctx: &mut DragContext,
         actions: &mut Vec<TreeAction>,
     ) {
         if !filter_lower.is_empty() && !node_matches_filter(node, filter_lower) {
@@ -553,7 +721,56 @@ impl FileTree {
         let row_height = 28.0;
         let full_width = ui.available_width();
         let (rect, response) =
-            ui.allocate_exact_size(Vec2::new(full_width, row_height), Sense::click());
+            ui.allocate_exact_size(Vec2::new(full_width, row_height), Sense::click_and_drag());
+
+        response.dnd_set_drag_payload(DraggedTreeItem {
+            path: node.path.clone(),
+            name: node.name.clone(),
+            is_dir: node.is_dir,
+        });
+
+        let hit_rect = rect.intersect(ui.clip_rect());
+        let ptr_over_row = hit_rect.is_positive()
+            && drag_ctx.ptr_pos.is_some_and(|p| hit_rect.contains(p));
+        if ptr_over_row {
+            drag_ctx.over_any_node = true;
+        }
+
+        let is_being_dragged = drag_ctx
+            .internal_drag
+            .as_ref()
+            .is_some_and(|it| it.path == node.path);
+        let is_valid_internal_drop_target = node.is_dir
+            && ptr_over_row
+            && drag_ctx
+                .internal_drag
+                .as_ref()
+                .is_some_and(|it| can_move_into_dir(&it.path, &node.path, it.is_dir));
+        let is_external_drop_hover =
+            node.is_dir && ptr_over_row && drag_ctx.external_hovering;
+        let is_drop_highlight = is_valid_internal_drop_target || is_external_drop_hover;
+
+        if node.is_dir && ptr_over_row && !drag_ctx.drop_consumed {
+            if is_valid_internal_drop_target && drag_ctx.pointer_released {
+                if let Some(item) = egui::DragAndDrop::take_payload::<DraggedTreeItem>(ui.ctx()) {
+                    if can_move_into_dir(&item.path, &node.path, item.is_dir) {
+                        actions.push(TreeAction::Move {
+                            src: item.path.clone(),
+                            target_dir: node.path.clone(),
+                        });
+                        drag_ctx.internal_drag = None;
+                        drag_ctx.drop_consumed = true;
+                    }
+                }
+            } else if !drag_ctx.external_dropped.is_empty() {
+                let paths = std::mem::take(&mut drag_ctx.external_dropped);
+                actions.push(TreeAction::ImportExternalFiles {
+                    paths,
+                    target_dir: node.path.clone(),
+                });
+                drag_ctx.drop_consumed = true;
+            }
+        }
 
         let painter = ui.painter();
 
@@ -566,7 +783,21 @@ impl FileTree {
             );
         }
 
-        if is_active {
+        if is_drop_highlight {
+            painter.rect_filled(rect, CornerRadius::same(6), palette.accent_soft);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                Stroke::new(1.5, palette.accent),
+                StrokeKind::Inside,
+            );
+        } else if is_being_dragged {
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(6),
+                palette.bg_tab_hover.gamma_multiply(0.65),
+            );
+        } else if is_active {
             painter.rect_filled(rect, CornerRadius::same(6), palette.accent_soft);
         } else if response.hovered() {
             painter.rect_filled(rect, CornerRadius::same(6), palette.bg_tab_hover);
@@ -601,7 +832,7 @@ impl FileTree {
                 } else {
                     Icon::FolderClosed
                 },
-                if response.hovered() {
+                if is_drop_highlight || response.hovered() {
                     palette.accent
                 } else {
                     palette.text_secondary
@@ -632,7 +863,9 @@ impl FileTree {
             &node.name
         };
 
-        let text_color = if is_active {
+        let text_color = if is_being_dragged {
+            palette.text_muted
+        } else if is_drop_highlight || is_active {
             palette.heading
         } else if node.is_dir {
             palette.text_secondary
@@ -762,6 +995,7 @@ impl FileTree {
                     palette,
                     active_file,
                     dirty_files,
+                    drag_ctx,
                     actions,
                 );
             }
@@ -861,4 +1095,407 @@ fn count_files(nodes: &[TreeNode]) -> usize {
         .iter()
         .map(|n| if n.is_dir { count_files(&n.children) } else { 1 })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, PointerButton, RawInput};
+
+    fn make_temp_vault(name: &str) -> PathBuf {
+        let dir = PathBuf::from("/tmp/agy-scratch").join(format!(
+            "obsidian_rs_tree_dnd_{}_{}",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("folder_a/sub")).unwrap();
+        std::fs::create_dir_all(dir.join("folder_b")).unwrap();
+        std::fs::write(dir.join("root.md"), "# root\n").unwrap();
+        std::fs::write(dir.join("folder_a/nested.md"), "# nested\n").unwrap();
+        std::fs::canonicalize(&dir).unwrap_or(dir)
+    }
+
+    fn run_tree_frame(
+        ctx: &egui::Context,
+        raw: RawInput,
+        tree: &mut FileTree,
+        palette: &ThemePalette,
+    ) -> Vec<TreeAction> {
+        let mut actions = Vec::new();
+        let dirty = HashSet::new();
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::Panel::left("sidebar")
+                .exact_size(260.0)
+                .show(ui, |ui| {
+                    actions = tree.ui(ui, palette, None, &dirty, 0);
+                });
+        });
+        out.textures_delta.clear();
+        actions
+    }
+
+    #[test]
+    fn can_move_into_dir_blocks_invalid_targets() {
+        let root = Path::new("/vault");
+        let a = Path::new("/vault/a");
+        let sub = Path::new("/vault/a/sub");
+        let b = Path::new("/vault/b");
+        let file_in_a = Path::new("/vault/a/note.md");
+
+        assert!(!can_move_into_dir(a, a, true));
+        assert!(!can_move_into_dir(a, sub, true));
+        assert!(!can_move_into_dir(file_in_a, a, false));
+        assert!(!can_move_into_dir(a, root, true));
+        assert!(can_move_into_dir(file_in_a, b, false));
+        assert!(can_move_into_dir(file_in_a, root, false));
+        assert!(can_move_into_dir(sub, b, true));
+    }
+
+    #[test]
+    fn drags_file_into_folder_and_root_and_preserves_payload_outside_sidebar() {
+        let vault = make_temp_vault("basic");
+        let folder_a = vault.join("folder_a");
+        let folder_b = vault.join("folder_b");
+        let nested_md = folder_a.join("nested.md");
+        let root_md = vault.join("root.md");
+
+        let mut tree = FileTree::new();
+        tree.set_root(vault.clone());
+        tree.expanded.insert(folder_a.clone());
+        let palette = ThemePalette::obsidian_night();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
+
+        // Initial layout frame
+        run_tree_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                ..Default::default()
+            },
+            &mut tree,
+            &palette,
+        );
+
+        // Compute approximate row centers:
+        // Scroll area holds: folder_a, folder_a/sub, folder_a/nested.md, folder_b, root.md
+        // Locate exact y dynamically by clicking probe? Easier: use known geometry from top margin.
+        // Instead verify via direct DragAndDrop payload injection over tree node & empty space
+        // AND real press/drag gesture starting on root.md.
+        let mut root_md_pos = None;
+        let mut folder_b_pos = None;
+        let mut nested_md_pos = None;
+        let mut folder_a_pos = None;
+        let mut empty_scroll_pos = Pos2::new(120.0, 420.0);
+        for y in (90..350).step_by(4) {
+            let p = Pos2::new(120.0, y as f32);
+            let acts = run_tree_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events: vec![
+                        Event::PointerMoved(p),
+                        Event::PointerButton {
+                            pos: p,
+                            button: PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                        Event::PointerButton {
+                            pos: p,
+                            button: PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                &mut tree,
+                &palette,
+            );
+            for a in acts {
+                if let TreeAction::OpenFile(path) = a {
+                    if path == nested_md {
+                        nested_md_pos.get_or_insert(p);
+                    } else if path == root_md {
+                        root_md_pos.get_or_insert(p);
+                    }
+                }
+            }
+            // Restore expanded state if click toggled folder_a/sub
+            tree.expanded.insert(folder_a.clone());
+        }
+        let nested_pos = nested_md_pos.expect("should find nested.md row");
+        let root_pos = root_md_pos.expect("should find root.md row");
+        // folder_b sits between nested.md and root.md; folder_a sits above sub
+        for y in (90..nested_pos.y as usize).step_by(4) {
+            let p = Pos2::new(120.0, y as f32);
+            let prev = tree.expanded.contains(&folder_a);
+            run_tree_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events: vec![
+                        Event::PointerMoved(p),
+                        Event::PointerButton {
+                            pos: p,
+                            button: PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                        Event::PointerButton {
+                            pos: p,
+                            button: PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                &mut tree,
+                &palette,
+            );
+            if tree.expanded.contains(&folder_a) != prev {
+                folder_a_pos = Some(p);
+                tree.expanded.insert(folder_a.clone());
+                break;
+            }
+        }
+        for y in (nested_pos.y as usize + 16..root_pos.y as usize).step_by(4) {
+            let p = Pos2::new(120.0, y as f32);
+            let prev = tree.expanded.contains(&folder_b);
+            run_tree_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events: vec![
+                        Event::PointerMoved(p),
+                        Event::PointerButton {
+                            pos: p,
+                            button: PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                        Event::PointerButton {
+                            pos: p,
+                            button: PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                &mut tree,
+                &palette,
+            );
+            if tree.expanded.contains(&folder_b) != prev {
+                folder_b_pos = Some(p);
+                tree.expanded.remove(&folder_b);
+                break;
+            }
+        }
+        let folder_a_pos = folder_a_pos.expect("should find folder_a row");
+        let folder_b_pos = folder_b_pos.expect("should find folder_b row");
+        empty_scroll_pos.y = root_pos.y + 80.0;
+
+        // 1. Real drag of root.md into folder_b
+        run_tree_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events: vec![
+                    Event::PointerMoved(root_pos),
+                    Event::PointerButton {
+                        pos: root_pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            &mut tree,
+            &palette,
+        );
+        run_tree_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events: vec![Event::PointerMoved(folder_b_pos)],
+                ..Default::default()
+            },
+            &mut tree,
+            &palette,
+        );
+        assert!(
+            egui::DragAndDrop::payload::<DraggedTreeItem>(&ctx)
+                .is_some_and(|it| it.path == root_md),
+            "payload must be set during drag"
+        );
+        let acts = run_tree_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events: vec![Event::PointerButton {
+                    pos: folder_b_pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            &mut tree,
+            &palette,
+        );
+        assert!(
+            acts.iter().any(|a| matches!(
+                a,
+                TreeAction::Move { src, target_dir } if src == &root_md && target_dir == &folder_b
+            )),
+            "expected Move root.md -> folder_b, got {:?}",
+            acts
+        );
+
+        // 2. Dropping nested.md onto its own parent folder_a must NOT fall through to root
+        egui::DragAndDrop::set_payload(
+            &ctx,
+            DraggedTreeItem {
+                path: nested_md.clone(),
+                name: "nested.md".to_string(),
+                is_dir: false,
+            },
+        );
+        let acts = run_tree_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events: vec![
+                    Event::PointerMoved(folder_a_pos),
+                    Event::PointerButton {
+                        pos: folder_a_pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            &mut tree,
+            &palette,
+        );
+        assert!(
+            !acts.iter().any(|a| matches!(a, TreeAction::Move { .. })),
+            "dropping onto own parent must not emit Move, got {:?}",
+            acts
+        );
+
+        // 3. Dropping nested.md into empty scroll area moves it to vault root
+        egui::DragAndDrop::set_payload(
+            &ctx,
+            DraggedTreeItem {
+                path: nested_md.clone(),
+                name: "nested.md".to_string(),
+                is_dir: false,
+            },
+        );
+        let acts = run_tree_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events: vec![
+                    Event::PointerMoved(empty_scroll_pos),
+                    Event::PointerButton {
+                        pos: empty_scroll_pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            &mut tree,
+            &palette,
+        );
+        assert!(
+            acts.iter().any(|a| matches!(
+                a,
+                TreeAction::Move { src, target_dir } if src == &nested_md && target_dir == &vault
+            )),
+            "expected Move nested.md -> vault root, got {:?}",
+            acts
+        );
+
+        // 4. Dragging a file out to the tab bar leaves payload intact for tab_bar to consume
+        egui::DragAndDrop::set_payload(
+            &ctx,
+            DraggedTreeItem {
+                path: root_md.clone(),
+                name: "root.md".to_string(),
+                is_dir: false,
+            },
+        );
+        let tab_bar_pos = Pos2::new(600.0, 20.0);
+        let _ = run_tree_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events: vec![Event::PointerMoved(tab_bar_pos)],
+                ..Default::default()
+            },
+            &mut tree,
+            &palette,
+        );
+        assert!(
+            egui::DragAndDrop::payload::<DraggedTreeItem>(&ctx)
+                .is_some_and(|it| it.path == root_md),
+            "payload must stay alive while hovering outside sidebar"
+        );
+
+        // 5. External dropped file over folder_b emits ImportExternalFiles
+        #[derive(Debug)]
+        struct MockDroppedFile(PathBuf);
+        impl egui::DroppedFile for MockDroppedFile {
+            fn path(&self) -> &Path {
+                &self.0
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                Ok(Vec::new())
+            }
+        }
+        let ext_file = PathBuf::from("/tmp/agy-scratch/ext_sample.md");
+        let acts = run_tree_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events: vec![Event::PointerMoved(folder_b_pos)],
+                dropped_files: vec![std::sync::Arc::new(MockDroppedFile(ext_file.clone()))],
+                ..Default::default()
+            },
+            &mut tree,
+            &palette,
+        );
+        assert!(
+            acts.iter().any(|a| matches!(
+                a,
+                TreeAction::ImportExternalFiles { paths, target_dir }
+                    if paths == &vec![ext_file.clone()] && target_dir == &folder_b
+            )),
+            "expected ImportExternalFiles to folder_b, got {:?}",
+            acts
+        );
+
+        let _ = std::fs::remove_dir_all(&vault);
+    }
 }

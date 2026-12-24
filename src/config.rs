@@ -31,11 +31,45 @@ impl Default for PdfReadingState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct MarkdownReadingState {
+    /// 0-based line index at the start of the top visible block.
+    pub top_line: usize,
+    /// Normalized vertical offset within that block in `[0.0, 1.0)`.
+    pub block_frac: f32,
+    /// Last scroll offset in logical points (used before first layout frame).
+    pub scroll_y: f32,
+    /// Last cursor byte position in the document.
+    pub cursor_byte: usize,
+}
+
+impl Default for MarkdownReadingState {
+    fn default() -> Self {
+        Self {
+            top_line: 0,
+            block_frac: 0.0,
+            scroll_y: 0.0,
+            cursor_byte: 0,
+        }
+    }
+}
+
+impl MarkdownReadingState {
+    pub fn is_initial(&self) -> bool {
+        self.top_line == 0
+            && self.block_frac <= 0.001
+            && self.scroll_y <= 1.0
+            && self.cursor_byte == 0
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub vault_path: Option<PathBuf>,
     pub open_tabs: Vec<PathBuf>,
     pub active_tab: Option<PathBuf>,
     pub pdf_positions: HashMap<PathBuf, PdfReadingState>,
+    pub markdown_positions: HashMap<PathBuf, MarkdownReadingState>,
     pub dark_mode: bool,
     pub theme_id: String,
     pub sidebar_open: bool,
@@ -58,6 +92,7 @@ impl Default for AppConfig {
             open_tabs: Vec::new(),
             active_tab: None,
             pdf_positions: HashMap::new(),
+            markdown_positions: HashMap::new(),
             dark_mode: true,
             theme_id: "obsidian_night".to_string(),
             sidebar_open: true,
