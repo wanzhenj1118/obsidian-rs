@@ -34,9 +34,14 @@ fn main() -> eframe::Result<()> {
 
     let cli_vault = args.get(1).filter(|a| !a.starts_with('-')).map(PathBuf::from);
     let cfg = AppConfig::load();
+    let initial_vaults = app::resolve_initial_vaults(cli_vault.clone(), &cfg);
+    let root_title = initial_vaults
+        .first()
+        .map(|p| app::vault_window_title(p))
+        .unwrap_or_else(|| "Obsidian-RS".to_string());
 
     let viewport = egui::ViewportBuilder::default()
-        .with_title("Obsidian-RS")
+        .with_title(root_title)
         .with_inner_size([cfg.window_width.max(960.0), cfg.window_height.max(620.0)])
         .with_min_inner_size([760.0, 500.0]);
 

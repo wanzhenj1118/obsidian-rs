@@ -106,7 +106,12 @@ pub struct PdfViewer {
 }
 
 impl PdfViewer {
-    pub fn open(path: PathBuf, saved: Option<PdfReadingState>, ctx: egui::Context) -> Self {
+    pub fn open(
+        path: PathBuf,
+        saved: Option<PdfReadingState>,
+        ctx: egui::Context,
+        viewport_id: egui::ViewportId,
+    ) -> Self {
         let initial_state = saved.clone().unwrap_or_default();
         let (page_sizes, page_links, outlines, load_error) = match cg_pdf::CgPdfDoc::open(&path) {
             Ok(doc) => {
@@ -166,7 +171,7 @@ impl PdfViewer {
                                     height_px: job.height_px,
                                     rgba,
                                 });
-                                worker_ctx.request_repaint();
+                                worker_ctx.request_repaint_of(viewport_id);
                             }
                         }
                     }
@@ -2442,7 +2447,12 @@ mod tests {
             fit_width: false,
             dark_invert: false,
         };
-        let mut viewer = PdfViewer::open(path.clone(), Some(saved), ctx.clone());
+        let mut viewer = PdfViewer::open(
+            path.clone(),
+            Some(saved),
+            ctx.clone(),
+            egui::ViewportId::ROOT,
+        );
         let palette = ThemePalette::obsidian_night();
         let mut out = ctx.run_ui(
             egui::RawInput {
@@ -2509,7 +2519,7 @@ mod tests {
         std::fs::write(&path, pdf).unwrap();
 
         let ctx = egui::Context::default();
-        let mut viewer = PdfViewer::open(path.clone(), None, ctx);
+        let mut viewer = PdfViewer::open(path.clone(), None, ctx, egui::ViewportId::ROOT);
         assert_eq!(viewer.page_links.len(), 2);
         assert_eq!(viewer.page_links[0].len(), 1, "page 1 should have 1 link annotation");
 

@@ -136,6 +136,7 @@ struct PdfEmbedKey {
 struct PdfEmbedJob {
     key: PdfEmbedKey,
     ctx: Context,
+    viewport_id: egui::ViewportId,
 }
 
 struct PdfEmbedResult {
@@ -198,10 +199,11 @@ impl MediaRenderer {
                         job.key.dark_invert,
                     );
                     let ctx = job.ctx.clone();
+                    let viewport_id = job.viewport_id;
                     if rtx.send(PdfEmbedResult { key: job.key, result: res }).is_err() {
                         break;
                     }
-                    ctx.request_repaint();
+                    ctx.request_repaint_of(viewport_id);
                 }
             })
             .is_ok();
@@ -419,6 +421,7 @@ impl MediaRenderer {
                 let _ = tx.send(PdfEmbedJob {
                     key,
                     ctx: ctx.clone(),
+                    viewport_id: ctx.viewport_id(),
                 });
             }
         }

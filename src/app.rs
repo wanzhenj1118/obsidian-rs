@@ -1,13 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Pos2, Rect, RichText,
-    Sense, Stroke, StrokeKind, Vec2,
+    Sense, Stroke, StrokeKind, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
 };
 
-use crate::config::{AppConfig, MarkdownReadingState, PdfReadingState};
+use crate::config::{AppConfig, MarkdownReadingState, PdfReadingState, VaultState};
 use crate::document::{BlockKind, Document, InlineSpanKind};
 use crate::editor::{EditorAction, EditorFonts, FormatKind, LivePreviewEditor};
 use crate::file_tree::{can_move_into_dir, DraggedTreeItem, FileTree, TreeAction};
@@ -65,13 +66,18 @@ impl EditorTab {
         }
     }
 
-    fn from_pdf(path: PathBuf, saved: Option<PdfReadingState>, ctx: egui::Context) -> Self {
+    fn from_pdf(
+        path: PathBuf,
+        saved: Option<PdfReadingState>,
+        ctx: egui::Context,
+        viewport_id: ViewportId,
+    ) -> Self {
         let title = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("PDF 文档")
             .to_string();
-        let viewer = PdfViewer::open(path.clone(), saved, ctx);
+        let viewer = PdfViewer::open(path.clone(), saved, ctx, viewport_id);
         Self {
             path,
             title,
@@ -117,11 +123,335 @@ struct PaletteEntry {
     kind: PaletteItemKind,
 }
 
+struct SharedAppState {
+    config: AppConfig,
+    available_fonts: Vec<EditorFontPreset>,
+    loaded_fonts: HashSet<String>,
+    open_vault_map: Vec<(ViewportId, PathBuf)>,
+    open_requests: Vec<(PathBuf, Option<Pos2>)>,
+    focus_requests: Vec<ViewportId>,
+    closed_viewports: Vec<ViewportId>,
+    settings_rev: u64,
+}
+
+impl SharedAppState {
+    fn sync_open_vaults_into_config(&mut self) {
+        if !self.open_vault_map.is_empty() {
+            let paths: Vec<PathBuf> = self
+                .open_vault_map
+                .iter()
+                .map(|(_, p)| p.clone())
+                .collect();
+            self.config.open_vaults = paths.clone();
+            self.config.vault_path = Some(paths[0].clone());
+        }
+    }
+
+    fn find_viewport_for_vault(&self, canonical: &Path) -> Option<ViewportId> {
+        self.open_vault_map
+            .iter()
+            .find(|(_, p)| p == canonical)
+            .map(|(id, _)| *id)
+    }
+
+    fn remove_viewport(&mut self, viewport_id: ViewportId, closing_vault: Option<PathBuf>) {
+        let remaining_len = self
+            .open_vault_map
+            .iter()
+            .filter(|(id, _)| *id != viewport_id)
+            .count();
+        if remaining_len > 0 {
+            self.open_vault_map.retain(|(id, _)| *id != viewport_id);
+            self.sync_open_vaults_into_config();
+        } else {
+            self.open_vault_map.retain(|(id, _)| *id != viewport_id);
+            // Remember the last closed vault so next launch reopens it.
+            if let Some(vp) = closing_vault {
+                self.config.open_vaults = vec![vp.clone()];
+                self.config.vault_path = Some(vp);
+            }
+        }
+    }
+}
+
+pub fn vault_window_title(vault_path: &Path) -> String {
+    let name = vault_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("未命名仓库");
+    format!("{name} — Obsidian-RS")
+}
+
+pub fn resolve_initial_vaults(cli_vault: Option<PathBuf>, cfg: &AppConfig) -> Vec<PathBuf> {
+    if let Some(vp) = cli_vault {
+        return vec![vp];
+    }
+
+    let mut vaults = Vec::new();
+    let mut seen = HashSet::new();
+    for candidate in &cfg.open_vaults {
+        if candidate.is_dir() {
+            let canon = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.clone());
+            if seen.insert(canon.clone()) {
+                vaults.push(canon);
+            }
+        }
+    }
+    if !vaults.is_empty() {
+        return vaults;
+    }
+
+    if let Some(vp) = cfg.vault_path.clone().filter(|p| p.is_dir()) {
+        return vec![std::fs::canonicalize(&vp).unwrap_or(vp)];
+    }
+
+    directories::UserDirs::new()
+        .and_then(|u| {
+            u.document_dir()
+                .map(|d| d.join("Obsidian-RS Demo"))
+                .or_else(|| Some(u.home_dir().join("Obsidian-RS Demo")))
+        })
+        .into_iter()
+        .collect()
+}
+
+fn ensure_vault_if_demo_or_empty(vp: &Path) {
+    if !vp.exists()
+        || std::fs::read_dir(vp)
+            .map(|mut d| d.next().is_none())
+            .unwrap_or(false)
+    {
+        let _ = ensure_demo_vault(vp);
+    }
+}
+
+fn make_vault_viewport_builder(
+    vault_path: &Path,
+    cfg: &AppConfig,
+    position: Option<Pos2>,
+) -> ViewportBuilder {
+    let mut builder = ViewportBuilder::default()
+        .with_title(vault_window_title(vault_path))
+        .with_inner_size([cfg.window_width.max(960.0), cfg.window_height.max(620.0)])
+        .with_min_inner_size([760.0, 500.0]);
+    if let Some(pos) = position {
+        builder = builder.with_position(pos);
+    }
+    builder
+}
+
+struct ChildWindow {
+    viewport_id: ViewportId,
+    builder: ViewportBuilder,
+    window: Arc<Mutex<VaultWindow>>,
+}
+
 pub struct ObsidianApp {
+    shared: Arc<Mutex<SharedAppState>>,
+    root_window: Option<VaultWindow>,
+    children: Vec<ChildWindow>,
+    next_window_seq: u64,
+    exiting: bool,
+    egui_ctx: egui::Context,
+}
+
+impl ObsidianApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        cli_vault: Option<PathBuf>,
+        launch_instant: Instant,
+    ) -> Self {
+        if std::env::var_os("OBSIDIAN_RS_LOG_PERF").is_some() {
+            eprintln!(
+                "PERF: app_new_enter_ms={:.2}",
+                launch_instant.elapsed().as_secs_f32() * 1000.0
+            );
+        }
+        let mut config = AppConfig::load();
+        let theme_id = ThemeId::from_str_or_dark(&config.theme_id, config.dark_mode);
+        config.theme_id = theme_id.as_str().to_string();
+        config.dark_mode = theme_id.is_dark();
+
+        let palette = ThemePalette::from_id(theme_id);
+        crate::theme::register_fonts(&cc.egui_ctx);
+        let available_fonts = discover_available_fonts();
+        let mut loaded_fonts = HashSet::new();
+        let active_font = available_fonts
+            .iter()
+            .find(|f| f.id == config.font_family)
+            .unwrap_or(&available_fonts[0])
+            .clone();
+        config.font_family = active_font.id.clone();
+        ensure_editor_font_loaded(&cc.egui_ctx, &active_font, &mut loaded_fonts);
+        palette.apply_to_ctx(&cc.egui_ctx);
+
+        let initial_vaults = resolve_initial_vaults(cli_vault, &config);
+        if let Some(first) = initial_vaults.first() {
+            ensure_vault_if_demo_or_empty(first);
+        }
+
+        let shared = Arc::new(Mutex::new(SharedAppState {
+            config,
+            available_fonts,
+            loaded_fonts,
+            open_vault_map: Vec::new(),
+            open_requests: Vec::new(),
+            focus_requests: Vec::new(),
+            closed_viewports: Vec::new(),
+            settings_rev: 0,
+        }));
+
+        let mut app = Self {
+            shared,
+            root_window: None,
+            children: Vec::new(),
+            next_window_seq: 1,
+            exiting: false,
+            egui_ctx: cc.egui_ctx.clone(),
+        };
+
+        if let Some((first, rest)) = initial_vaults.split_first() {
+            let root_vp = VaultWindow::new(
+                cc.egui_ctx.clone(),
+                ViewportId::ROOT,
+                Arc::clone(&app.shared),
+                Some(first.clone()),
+                launch_instant,
+            );
+            cc.egui_ctx
+                .send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Title(vault_window_title(first)));
+            app.root_window = Some(root_vp);
+
+            for (i, vp) in rest.iter().enumerate() {
+                let offset = 36.0 * (i as f32 + 1.0);
+                app.spawn_child_vault(vp.clone(), Some(Pos2::new(80.0 + offset, 60.0 + offset)));
+            }
+        } else {
+            let root_vp = VaultWindow::new(
+                cc.egui_ctx.clone(),
+                ViewportId::ROOT,
+                Arc::clone(&app.shared),
+                None,
+                launch_instant,
+            );
+            app.root_window = Some(root_vp);
+        }
+
+        let mut s = app.shared.lock().unwrap();
+        s.sync_open_vaults_into_config();
+        s.config.save();
+        drop(s);
+
+        app
+    }
+
+    fn spawn_child_vault(&mut self, vault_path: PathBuf, position: Option<Pos2>) {
+        let canonical = std::fs::canonicalize(&vault_path).unwrap_or(vault_path);
+        if let Some(existing_vp) = self.shared.lock().unwrap().find_viewport_for_vault(&canonical) {
+            self.egui_ctx
+                .send_viewport_cmd_to(existing_vp, ViewportCommand::Visible(true));
+            self.egui_ctx
+                .send_viewport_cmd_to(existing_vp, ViewportCommand::Focus);
+            self.egui_ctx.request_repaint_of(existing_vp);
+            return;
+        }
+
+        let seq = self.next_window_seq;
+        self.next_window_seq += 1;
+        let viewport_id = ViewportId::from_hash_of(("vault_window", seq));
+        let cfg_snapshot = self.shared.lock().unwrap().config.clone();
+        let builder = make_vault_viewport_builder(&canonical, &cfg_snapshot, position);
+        let win = VaultWindow::new(
+            self.egui_ctx.clone(),
+            viewport_id,
+            Arc::clone(&self.shared),
+            Some(canonical),
+            Instant::now(),
+        );
+        self.children.push(ChildWindow {
+            viewport_id,
+            builder,
+            window: Arc::new(Mutex::new(win)),
+        });
+        self.shared.lock().unwrap().sync_open_vaults_into_config();
+        self.shared.lock().unwrap().config.save();
+        self.egui_ctx
+            .send_viewport_cmd_to(viewport_id, ViewportCommand::Focus);
+        self.egui_ctx.request_repaint_of(viewport_id);
+    }
+
+    fn process_shared_requests(&mut self, ctx: &egui::Context) {
+        let (open_requests, focus_requests, closed_viewports) = {
+            let mut s = self.shared.lock().unwrap();
+            (
+                std::mem::take(&mut s.open_requests),
+                std::mem::take(&mut s.focus_requests),
+                std::mem::take(&mut s.closed_viewports),
+            )
+        };
+
+        if !closed_viewports.is_empty() {
+            let closed_set: HashSet<ViewportId> = closed_viewports.into_iter().collect();
+            self.children.retain(|c| !closed_set.contains(&c.viewport_id));
+        }
+
+        for vp_id in focus_requests {
+            ctx.send_viewport_cmd_to(vp_id, ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd_to(vp_id, ViewportCommand::Focus);
+            ctx.request_repaint_of(vp_id);
+        }
+
+        for (vault_path, pos) in open_requests {
+            self.spawn_child_vault(vault_path, pos);
+        }
+
+        // If the root window was closed while child windows were open, exit once the last child closes.
+        if self.root_window.is_none() && self.children.is_empty() && !self.exiting {
+            self.exiting = true;
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+    }
+
+    fn register_child_viewports(&self, ctx: &egui::Context) {
+        for child in &self.children {
+            let win_arc = Arc::clone(&child.window);
+            let vp_id = child.viewport_id;
+            let builder = child.builder.clone();
+            ctx.show_viewport_deferred(vp_id, builder, move |ui, _class| {
+                let child_ctx = ui.ctx().clone();
+                let should_close = {
+                    let mut win = win_arc.lock().unwrap();
+                    let close_req = child_ctx.input(|i| i.viewport().close_requested());
+                    if close_req && !win.close_confirmed {
+                        if win.has_dirty_tabs() {
+                            win.pending_close_window = true;
+                        } else {
+                            win.close_confirmed = true;
+                        }
+                    }
+                    if !win.close_confirmed {
+                        win.render_ui(&child_ctx, ui);
+                    }
+                    win.close_confirmed
+                };
+                if should_close {
+                    let mut win = win_arc.lock().unwrap();
+                    win.finalize_close(&child_ctx);
+                }
+            });
+        }
+    }
+}
+
+struct VaultWindow {
+    viewport_id: ViewportId,
+    shared: Arc<Mutex<SharedAppState>>,
+    last_settings_rev: u64,
     config: AppConfig,
     palette: ThemePalette,
     available_fonts: Vec<EditorFontPreset>,
-    loaded_fonts: HashSet<String>,
     editor_fonts: EditorFonts,
     vault_root: Option<PathBuf>,
     file_tree: FileTree,
@@ -163,6 +493,8 @@ pub struct ObsidianApp {
     quick_switcher_just_opened: bool,
     status_toast: Option<(String, Instant)>,
     pending_close_tab: Option<usize>,
+    pending_close_window: bool,
+    close_confirmed: bool,
     recent_self_writes: HashMap<PathBuf, Instant>,
     startup_ms: f32,
     launch_instant: Instant,
@@ -171,65 +503,36 @@ pub struct ObsidianApp {
     egui_ctx: egui::Context,
 }
 
-impl ObsidianApp {
-    pub fn new(
-        cc: &eframe::CreationContext<'_>,
-        cli_vault: Option<PathBuf>,
+impl VaultWindow {
+    fn new(
+        egui_ctx: egui::Context,
+        viewport_id: ViewportId,
+        shared: Arc<Mutex<SharedAppState>>,
+        vault_path: Option<PathBuf>,
         launch_instant: Instant,
     ) -> Self {
-        if std::env::var_os("OBSIDIAN_RS_LOG_PERF").is_some() {
-            eprintln!(
-                "PERF: app_new_enter_ms={:.2}",
-                launch_instant.elapsed().as_secs_f32() * 1000.0
-            );
-        }
-        let mut config = AppConfig::load();
+        let (config, available_fonts, settings_rev) = {
+            let s = shared.lock().unwrap();
+            (s.config.clone(), s.available_fonts.clone(), s.settings_rev)
+        };
         let theme_id = ThemeId::from_str_or_dark(&config.theme_id, config.dark_mode);
-        config.theme_id = theme_id.as_str().to_string();
-        config.dark_mode = theme_id.is_dark();
-
         let palette = ThemePalette::from_id(theme_id);
-        crate::theme::register_fonts(&cc.egui_ctx);
-        let available_fonts = discover_available_fonts();
-        let mut loaded_fonts = HashSet::new();
         let active_font = available_fonts
             .iter()
             .find(|f| f.id == config.font_family)
             .unwrap_or(&available_fonts[0]);
-        config.font_family = active_font.id.clone();
-        ensure_editor_font_loaded(&cc.egui_ctx, active_font, &mut loaded_fonts);
         let editor_fonts = EditorFonts {
             regular: active_font.regular_family(),
             bold: active_font.bold_family(),
         };
-        palette.apply_to_ctx(&cc.egui_ctx);
 
-        let vault_path = cli_vault
-            .or_else(|| config.vault_path.clone().filter(|p| p.exists()))
-            .or_else(|| {
-                directories::UserDirs::new().and_then(|u| {
-                    u.document_dir()
-                        .map(|d| d.join("Obsidian-RS Demo"))
-                        .or_else(|| Some(u.home_dir().join("Obsidian-RS Demo")))
-                })
-            });
-
-        if let Some(ref vp) = vault_path {
-            if !vp.exists()
-                || std::fs::read_dir(vp)
-                    .map(|mut d| d.next().is_none())
-                    .unwrap_or(false)
-            {
-                let _ = ensure_demo_vault(vp);
-            }
-            config.vault_path = Some(vp.clone());
-        }
-
-        let mut app = Self {
+        let mut win = Self {
+            viewport_id,
+            shared,
+            last_settings_rev: settings_rev,
             config,
             palette,
             available_fonts,
-            loaded_fonts,
             editor_fonts,
             vault_root: None,
             file_tree: FileTree::new(),
@@ -271,23 +574,133 @@ impl ObsidianApp {
             quick_switcher_just_opened: false,
             status_toast: None,
             pending_close_tab: None,
+            pending_close_window: false,
+            close_confirmed: false,
             recent_self_writes: HashMap::new(),
             startup_ms: 0.0,
             launch_instant,
             perf_logged: false,
             theme_applied: true,
-            egui_ctx: cc.egui_ctx.clone(),
+            egui_ctx,
         };
 
         if let Some(vp) = vault_path {
-            app.open_vault(vp, true);
+            win.open_vault(vp, true);
         }
 
-        app.startup_ms = launch_instant.elapsed().as_secs_f32() * 1000.0;
+        win.startup_ms = launch_instant.elapsed().as_secs_f32() * 1000.0;
         if std::env::var_os("OBSIDIAN_RS_LOG_PERF").is_some() {
-            eprintln!("PERF: app_new_done_ms={:.2}", app.startup_ms);
+            eprintln!("PERF: app_new_done_ms={:.2}", win.startup_ms);
         }
-        app
+        win
+    }
+
+    fn win_id(&self, key: impl std::hash::Hash + std::fmt::Debug) -> egui::Id {
+        egui::Id::unique((self.viewport_id, key))
+    }
+
+    fn has_dirty_tabs(&self) -> bool {
+        self.tabs.iter().any(|t| t.is_dirty())
+    }
+
+    fn sync_shared_settings(&mut self) {
+        let (rev, theme_id_str, dark_mode, font_family, font_size, editor_max_width, live_preview) = {
+            let s = self.shared.lock().unwrap();
+            if s.settings_rev == self.last_settings_rev {
+                return;
+            }
+            (
+                s.settings_rev,
+                s.config.theme_id.clone(),
+                s.config.dark_mode,
+                s.config.font_family.clone(),
+                s.config.font_size,
+                s.config.editor_max_width,
+                s.config.live_preview,
+            )
+        };
+
+        self.last_settings_rev = rev;
+        let new_theme_id = ThemeId::from_str_or_dark(&theme_id_str, dark_mode);
+        let theme_changed = new_theme_id != self.palette.id;
+        let font_changed = font_family != self.config.font_family;
+        let mode_changed = live_preview != self.config.live_preview;
+
+        self.config.theme_id = new_theme_id.as_str().to_string();
+        self.config.dark_mode = new_theme_id.is_dark();
+        self.config.font_family = font_family;
+        self.config.font_size = font_size;
+        self.config.editor_max_width = editor_max_width;
+        self.config.live_preview = live_preview;
+
+        if theme_changed {
+            self.palette = ThemePalette::from_id(new_theme_id);
+            self.math_renderer.invalidate_all();
+        }
+        if font_changed {
+            if let Some(preset) = self
+                .available_fonts
+                .iter()
+                .find(|f| f.id == self.config.font_family)
+            {
+                self.editor_fonts = EditorFonts {
+                    regular: preset.regular_family(),
+                    bold: preset.bold_family(),
+                };
+            }
+            for tab in &mut self.tabs {
+                tab.reset_layout_cache();
+            }
+        }
+        if mode_changed {
+            for tab in &mut self.tabs {
+                tab.reset_layout_cache();
+            }
+        }
+    }
+
+    fn update_global_setting(&mut self, f: impl FnOnce(&mut AppConfig)) {
+        let siblings: Vec<ViewportId> = {
+            let mut s = self.shared.lock().unwrap();
+            f(&mut self.config);
+            s.config.theme_id = self.config.theme_id.clone();
+            s.config.dark_mode = self.config.dark_mode;
+            s.config.font_family = self.config.font_family.clone();
+            s.config.font_size = self.config.font_size;
+            s.config.editor_max_width = self.config.editor_max_width;
+            s.config.live_preview = self.config.live_preview;
+            s.settings_rev += 1;
+            self.last_settings_rev = s.settings_rev;
+            s.config.save();
+            s.open_vault_map
+                .iter()
+                .map(|(id, _)| *id)
+                .filter(|id| *id != self.viewport_id)
+                .collect()
+        };
+        for vp in siblings {
+            self.egui_ctx.request_repaint_of(vp);
+        }
+    }
+
+    fn finalize_close(&mut self, ctx: &egui::Context) {
+        let closing_vault = self.vault_root.clone();
+        let mut s = self.shared.lock().unwrap();
+        self.sync_reading_positions_into(&mut s.config);
+        if let Some(ref vr) = closing_vault {
+            let state = VaultState {
+                open_tabs: self.tabs.iter().map(|t| t.path.clone()).collect(),
+                active_tab: self.tabs.get(self.active_tab_idx).map(|t| t.path.clone()),
+            };
+            s.config.set_vault_state(vr.clone(), state);
+        }
+        s.remove_viewport(self.viewport_id, closing_vault);
+        s.config.save();
+        if self.viewport_id != ViewportId::ROOT {
+            s.closed_viewports.push(self.viewport_id);
+        }
+        drop(s);
+        ctx.request_repaint_of(ViewportId::ROOT);
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
@@ -301,12 +714,13 @@ impl ObsidianApp {
     }
 
     fn set_theme(&mut self, theme_id: ThemeId) {
-        self.config.theme_id = theme_id.as_str().to_string();
-        self.config.dark_mode = theme_id.is_dark();
         self.palette = ThemePalette::from_id(theme_id);
         self.palette.apply_to_ctx(&self.egui_ctx);
         self.math_renderer.invalidate_all();
-        self.save_config();
+        self.update_global_setting(|cfg| {
+            cfg.theme_id = theme_id.as_str().to_string();
+            cfg.dark_mode = theme_id.is_dark();
+        });
     }
 
     fn set_font_family(&mut self, font_id: &str) {
@@ -318,8 +732,10 @@ impl ObsidianApp {
         else {
             return;
         };
-        ensure_editor_font_loaded(&self.egui_ctx, &preset, &mut self.loaded_fonts);
-        self.config.font_family = preset.id.clone();
+        {
+            let mut s = self.shared.lock().unwrap();
+            ensure_editor_font_loaded(&self.egui_ctx, &preset, &mut s.loaded_fonts);
+        }
         self.editor_fonts = EditorFonts {
             regular: preset.regular_family(),
             bold: preset.bold_family(),
@@ -328,7 +744,10 @@ impl ObsidianApp {
             tab.reset_layout_cache();
         }
         self.set_toast(format!("已切换字体：{}", preset.display_name));
-        self.save_config();
+        let new_id = preset.id;
+        self.update_global_setting(|cfg| {
+            cfg.font_family = new_id;
+        });
     }
 
     fn toggle_theme_polarity(&mut self) {
@@ -347,10 +766,19 @@ impl ObsidianApp {
     fn open_vault(&mut self, path: PathBuf, restore_tabs: bool) {
         let canonical = std::fs::canonicalize(&path).unwrap_or(path);
         self.vault_root = Some(canonical.clone());
-        self.config.vault_path = Some(canonical.clone());
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.open_vault_map.retain(|(id, _)| *id != self.viewport_id);
+            s.open_vault_map.push((self.viewport_id, canonical.clone()));
+            s.sync_open_vaults_into_config();
+        }
         self.file_tree.set_root(canonical.clone());
         self.vault_index.set_root(canonical.clone());
         self.fulltext_dirty = true;
+        self.egui_ctx.send_viewport_cmd_to(
+            self.viewport_id,
+            ViewportCommand::Title(vault_window_title(&canonical)),
+        );
 
         let (raw_macros, reg) = MacroRegistry::load_from_vault(&canonical);
         self.vault_macros_raw = raw_macros.clone();
@@ -358,7 +786,7 @@ impl ObsidianApp {
         self.vault_macros = reg;
         self.math_renderer.invalidate_all();
 
-        match VaultWatcher::start(&canonical, self.egui_ctx.clone()) {
+        match VaultWatcher::start(&canonical, self.egui_ctx.clone(), self.viewport_id) {
             Ok(w) => self.watcher = Some(w),
             Err(e) => {
                 self.watcher = None;
@@ -370,14 +798,13 @@ impl ObsidianApp {
         self.active_tab_idx = 0;
 
         if restore_tabs {
-            let saved_tabs = self.config.open_tabs.clone();
-            let saved_active = self.config.active_tab.clone();
-            for p in saved_tabs {
+            let saved_state = self.shared.lock().unwrap().config.vault_state_for(&canonical);
+            for p in saved_state.open_tabs {
                 if p.is_file() && (p.starts_with(&canonical) || is_pdf_path(&p)) {
                     self.open_file(p);
                 }
             }
-            if let Some(act) = saved_active {
+            if let Some(act) = saved_state.active_tab {
                 if let Some(idx) = self.tabs.iter().position(|t| t.path == act) {
                     self.active_tab_idx = idx;
                 }
@@ -416,9 +843,21 @@ impl ObsidianApp {
             return;
         }
         if is_pdf_path(&canonical) {
-            let saved = self.config.pdf_positions.get(&canonical).cloned();
+            let saved = self
+                .shared
+                .lock()
+                .unwrap()
+                .config
+                .pdf_positions
+                .get(&canonical)
+                .cloned();
             let restored_page = saved.as_ref().map(|s| s.page).unwrap_or(0);
-            let tab = EditorTab::from_pdf(canonical, saved, self.egui_ctx.clone());
+            let tab = EditorTab::from_pdf(
+                canonical,
+                saved,
+                self.egui_ctx.clone(),
+                self.viewport_id,
+            );
             let page_count = match &tab.content {
                 TabContent::Pdf { viewer } => viewer.page_count(),
                 _ => 0,
@@ -435,7 +874,14 @@ impl ObsidianApp {
             self.set_toast("无法读取文件");
             return;
         };
-        let saved = self.config.markdown_positions.get(&canonical).cloned();
+        let saved = self
+            .shared
+            .lock()
+            .unwrap()
+            .config
+            .markdown_positions
+            .get(&canonical)
+            .cloned();
         let restored_top_line = saved.as_ref().map(|s| s.top_line).unwrap_or(0);
         let tab = EditorTab::from_markdown(canonical, &content, saved);
         let line_count = match &tab.content {
@@ -745,20 +1191,23 @@ impl ObsidianApp {
             self.pending_close_tab = Some(idx);
             return;
         }
-        match &tab.content {
-            TabContent::Pdf { viewer } => {
-                self.config
-                    .pdf_positions
-                    .insert(tab.path.clone(), viewer.reading_state());
-            }
-            TabContent::Markdown { editor, .. } => {
-                let state = editor.reading_state();
-                if state.is_initial() {
-                    self.config.markdown_positions.remove(&tab.path);
-                } else {
-                    self.config
-                        .markdown_positions
-                        .insert(tab.path.clone(), state);
+        {
+            let mut s = self.shared.lock().unwrap();
+            match &tab.content {
+                TabContent::Pdf { viewer } => {
+                    s.config
+                        .pdf_positions
+                        .insert(tab.path.clone(), viewer.reading_state());
+                }
+                TabContent::Markdown { editor, .. } => {
+                    let state = editor.reading_state();
+                    if state.is_initial() {
+                        s.config.markdown_positions.remove(&tab.path);
+                    } else {
+                        s.config
+                            .markdown_positions
+                            .insert(tab.path.clone(), state);
+                    }
                 }
             }
         }
@@ -922,6 +1371,9 @@ impl ObsidianApp {
                     } else if self.show_macros_modal {
                         self.show_macros_modal = false;
                         self.focus_active_editor();
+                    } else if self.pending_close_window {
+                        self.pending_close_window = false;
+                        self.focus_active_editor();
                     } else if self.pending_close_tab.is_some() {
                         self.pending_close_tab = None;
                         self.focus_active_editor();
@@ -992,11 +1444,11 @@ impl ObsidianApp {
                     });
                 }
                 "toggle_mode" => {
-                    self.config.live_preview = !self.config.live_preview;
+                    let next = !self.config.live_preview;
                     for tab in &mut self.tabs {
                         tab.reset_layout_cache();
                     }
-                    self.save_config();
+                    self.update_global_setting(|cfg| cfg.live_preview = next);
                 }
                 "toggle_theme" => self.toggle_theme_polarity(),
                 "font_up" => {
@@ -1005,8 +1457,8 @@ impl ObsidianApp {
                     {
                         viewer.zoom_in();
                     } else {
-                        self.config.font_size = (self.config.font_size + 1.0).min(26.0);
-                        self.save_config();
+                        let next = (self.config.font_size + 1.0).min(26.0);
+                        self.update_global_setting(|cfg| cfg.font_size = next);
                     }
                 }
                 "font_down" => {
@@ -1015,8 +1467,8 @@ impl ObsidianApp {
                     {
                         viewer.zoom_out();
                     } else {
-                        self.config.font_size = (self.config.font_size - 1.0).max(12.0);
-                        self.save_config();
+                        let next = (self.config.font_size - 1.0).max(12.0);
+                        self.update_global_setting(|cfg| cfg.font_size = next);
                     }
                 }
                 "next_tab" if !self.tabs.is_empty() => {
@@ -1037,11 +1489,46 @@ impl ObsidianApp {
 
     fn pick_vault_dialog(&mut self) {
         if let Some(folder) = rfd::FileDialog::new()
-            .set_title("选择 Obsidian 仓库文件夹")
+            .set_title("打开仓库文件夹")
             .pick_folder()
         {
-            self.open_vault(folder, false);
+            self.request_open_vault(folder);
         }
+    }
+
+    fn request_open_vault(&mut self, folder: PathBuf) {
+        let canonical = std::fs::canonicalize(&folder).unwrap_or(folder);
+        if self.vault_root.as_deref() == Some(canonical.as_path()) {
+            self.set_toast("当前窗口已打开此仓库");
+            return;
+        }
+        let existing = {
+            let s = self.shared.lock().unwrap();
+            s.find_viewport_for_vault(&canonical)
+        };
+        if let Some(existing_vp) = existing {
+            {
+                let mut s = self.shared.lock().unwrap();
+                s.focus_requests.push(existing_vp);
+            }
+            self.egui_ctx
+                .send_viewport_cmd_to(existing_vp, ViewportCommand::Visible(true));
+            self.egui_ctx
+                .send_viewport_cmd_to(existing_vp, ViewportCommand::Focus);
+            self.egui_ctx.request_repaint_of(ViewportId::ROOT);
+            self.set_toast("该仓库已在另一个窗口中打开");
+            return;
+        }
+
+        let cascade_pos = self
+            .egui_ctx
+            .input(|i| i.viewport().outer_rect)
+            .map(|r| Pos2::new(r.min.x + 36.0, r.min.y + 36.0));
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.open_requests.push((canonical, cascade_pos));
+        }
+        self.egui_ctx.request_repaint_of(ViewportId::ROOT);
     }
 
     fn handle_tree_actions(&mut self, actions: Vec<TreeAction>) {
@@ -1056,15 +1543,18 @@ impl ObsidianApp {
                 TreeAction::Rename { old, new } => {
                     if std::fs::rename(&old, &new).is_ok() {
                         let new_canon = std::fs::canonicalize(&new).unwrap_or(new);
-                        if let Some(state) = self.config.markdown_positions.remove(&old) {
-                            self.config
-                                .markdown_positions
-                                .insert(new_canon.clone(), state);
-                        }
-                        if let Some(state) = self.config.pdf_positions.remove(&old) {
-                            self.config
-                                .pdf_positions
-                                .insert(new_canon.clone(), state);
+                        {
+                            let mut s = self.shared.lock().unwrap();
+                            if let Some(state) = s.config.markdown_positions.remove(&old) {
+                                s.config
+                                    .markdown_positions
+                                    .insert(new_canon.clone(), state);
+                            }
+                            if let Some(state) = s.config.pdf_positions.remove(&old) {
+                                s.config
+                                    .pdf_positions
+                                    .insert(new_canon.clone(), state);
+                            }
                         }
                         for tab in &mut self.tabs {
                             if tab.path == old {
@@ -1098,8 +1588,11 @@ impl ObsidianApp {
                     match std::fs::rename(&src, &dest) {
                         Ok(()) => {
                             let dest_canon = std::fs::canonicalize(&dest).unwrap_or(dest);
-                            rewrite_path_map(&mut self.config.markdown_positions, &src, &dest_canon);
-                            rewrite_path_map(&mut self.config.pdf_positions, &src, &dest_canon);
+                            {
+                                let mut s = self.shared.lock().unwrap();
+                                rewrite_path_map(&mut s.config.markdown_positions, &src, &dest_canon);
+                                rewrite_path_map(&mut s.config.pdf_positions, &src, &dest_canon);
+                            }
                             let old_expanded: Vec<PathBuf> =
                                 self.file_tree.expanded.drain().collect();
                             for p in old_expanded {
@@ -1186,12 +1679,15 @@ impl ObsidianApp {
                         std::fs::remove_file(&p).is_ok()
                     };
                     if ok {
-                        self.config
-                            .markdown_positions
-                            .retain(|path, _| !path.starts_with(&p));
-                        self.config
-                            .pdf_positions
-                            .retain(|path, _| !path.starts_with(&p));
+                        {
+                            let mut s = self.shared.lock().unwrap();
+                            s.config
+                                .markdown_positions
+                                .retain(|path, _| !path.starts_with(&p));
+                            s.config
+                                .pdf_positions
+                                .retain(|path, _| !path.starts_with(&p));
+                        }
                         self.tabs.retain(|t| !t.path.starts_with(&p));
                         if self.active_tab_idx >= self.tabs.len() && !self.tabs.is_empty() {
                             self.active_tab_idx = self.tabs.len() - 1;
@@ -1215,22 +1711,19 @@ impl ObsidianApp {
         }
     }
 
-    fn sync_reading_positions_into_config(&mut self) {
+    fn sync_reading_positions_into(&self, cfg: &mut AppConfig) {
         for tab in &self.tabs {
             match &tab.content {
                 TabContent::Pdf { viewer } => {
-                    self.config
-                        .pdf_positions
+                    cfg.pdf_positions
                         .insert(tab.path.clone(), viewer.reading_state());
                 }
                 TabContent::Markdown { editor, .. } => {
                     let state = editor.reading_state();
                     if state.is_initial() {
-                        self.config.markdown_positions.remove(&tab.path);
+                        cfg.markdown_positions.remove(&tab.path);
                     } else {
-                        self.config
-                            .markdown_positions
-                            .insert(tab.path.clone(), state);
+                        cfg.markdown_positions.insert(tab.path.clone(), state);
                     }
                 }
             }
@@ -1238,10 +1731,22 @@ impl ObsidianApp {
     }
 
     fn save_config(&mut self) {
-        self.sync_reading_positions_into_config();
-        self.config.open_tabs = self.tabs.iter().map(|t| t.path.clone()).collect();
-        self.config.active_tab = self.tabs.get(self.active_tab_idx).map(|t| t.path.clone());
-        self.config.save();
+        let mut s = self.shared.lock().unwrap();
+        self.sync_reading_positions_into(&mut s.config);
+        s.config.sidebar_open = self.config.sidebar_open;
+        s.config.sidebar_width = self.config.sidebar_width;
+        s.config.outline_open = self.config.outline_open;
+        s.config.outline_width = self.config.outline_width;
+        s.config.zen_mode = self.config.zen_mode;
+        if let Some(ref vr) = self.vault_root {
+            let state = VaultState {
+                open_tabs: self.tabs.iter().map(|t| t.path.clone()).collect(),
+                active_tab: self.tabs.get(self.active_tab_idx).map(|t| t.path.clone()),
+            };
+            s.config.set_vault_state(vr.clone(), state);
+        }
+        s.sync_open_vaults_into_config();
+        s.config.save();
     }
 
     fn render_activity_rail(&mut self, ui: &mut egui::Ui) {
@@ -1398,7 +1903,7 @@ impl ObsidianApp {
                 palette.accent,
                 palette.bg_tab_hover,
                 palette.accent_soft,
-                "切换仓库文件夹 (Cmd+O)",
+                "打开仓库文件夹 (Cmd+O)",
             )
             .clicked()
             {
@@ -1806,18 +2311,17 @@ impl ObsidianApp {
                             .map(|p| p.x < seg_rect.center().x)
                             .unwrap_or(!self.config.live_preview);
                         if clicked_live != self.config.live_preview {
-                            self.config.live_preview = clicked_live;
                             for tab in &mut self.tabs {
                                 tab.reset_layout_cache();
                             }
-                            self.save_config();
+                            self.update_global_setting(|cfg| cfg.live_preview = clicked_live);
                         } else {
                             // Clicking active half still toggles for convenience
-                            self.config.live_preview = !self.config.live_preview;
+                            let next = !self.config.live_preview;
                             for tab in &mut self.tabs {
                                 tab.reset_layout_cache();
                             }
-                            self.save_config();
+                            self.update_global_setting(|cfg| cfg.live_preview = next);
                         }
                         self.focus_active_editor();
                     }
@@ -1832,7 +2336,8 @@ impl ObsidianApp {
                 Pos2::new(empty_right, row_rect.bottom() - 5.0),
             );
             if empty_rect.width() >= 20.0 {
-                let internal_drag = egui::DragAndDrop::payload::<DraggedTreeItem>(ui.ctx());
+                let internal_drag = egui::DragAndDrop::payload::<DraggedTreeItem>(ui.ctx())
+                    .filter(|it| it.source_viewport == self.viewport_id);
                 let internal_openable = internal_drag.as_ref().is_some_and(|it| !it.is_dir);
                 let ext_hovering = ui.input(|i| !i.raw.hovered_files.is_empty());
                 let ext_dropped: Vec<PathBuf> = ui.input(|i| {
@@ -2966,6 +3471,7 @@ impl ObsidianApp {
         let popover_h = 248.0 + font_area_h;
 
         egui::Window::new("appearance_popover")
+            .id(self.win_id("appearance_popover"))
             .title_bar(false)
             .resizable(false)
             .collapsible(false)
@@ -3208,8 +3714,8 @@ impl ObsidianApp {
                             )
                             .clicked()
                         {
-                            self.config.font_size = (self.config.font_size + 1.0).min(26.0);
-                            self.save_config();
+                            let next = (self.config.font_size + 1.0).min(26.0);
+                            self.update_global_setting(|cfg| cfg.font_size = next);
                         }
                         ui.label(
                             RichText::new(format!("{:.0}px", self.config.font_size))
@@ -3224,8 +3730,8 @@ impl ObsidianApp {
                             )
                             .clicked()
                         {
-                            self.config.font_size = (self.config.font_size - 1.0).max(12.0);
-                            self.save_config();
+                            let next = (self.config.font_size - 1.0).max(12.0);
+                            self.update_global_setting(|cfg| cfg.font_size = next);
                         }
                     });
                 });
@@ -3257,8 +3763,7 @@ impl ObsidianApp {
                             ))
                             .min_size(Vec2::new(42.0, 24.0));
                             if ui.add(btn).clicked() {
-                                self.config.editor_max_width = width;
-                                self.save_config();
+                                self.update_global_setting(|cfg| cfg.editor_max_width = width);
                             }
                         }
                     });
@@ -3396,8 +3901,8 @@ impl ObsidianApp {
             kind: PaletteItemKind::Action("toggle_zen"),
         });
         entries.push(PaletteEntry {
-            title: "切换仓库文件夹".to_string(),
-            subtitle: "打开其他本地 Markdown 仓库 (Cmd+O)".to_string(),
+            title: "打开仓库文件夹".to_string(),
+            subtitle: "在新窗口中打开本地 Markdown 仓库 (Cmd+O)".to_string(),
             badge: "命令",
             kind: PaletteItemKind::Action("open_vault"),
         });
@@ -3450,7 +3955,7 @@ impl ObsidianApp {
 
         // Dim backdrop
         let screen_rect = ctx.content_rect();
-        egui::Area::new(egui::Id::unique("quick_switcher_backdrop"))
+        egui::Area::new(self.win_id("quick_switcher_backdrop"))
             .order(egui::Order::Middle)
             .fixed_pos(screen_rect.min)
             .show(ctx, |ui| {
@@ -3466,6 +3971,7 @@ impl ObsidianApp {
             });
 
         egui::Window::new("quick_switcher_modal")
+            .id(self.win_id("quick_switcher_modal"))
             .title_bar(false)
             .resizable(false)
             .collapsible(false)
@@ -3654,11 +4160,11 @@ impl ObsidianApp {
                             self.show_macros_modal = true;
                         }
                         "toggle_mode" => {
-                            self.config.live_preview = !self.config.live_preview;
+                            let next = !self.config.live_preview;
                             for tab in &mut self.tabs {
                                 tab.reset_layout_cache();
                             }
-                            self.save_config();
+                            self.update_global_setting(|cfg| cfg.live_preview = next);
                             self.focus_active_editor();
                         }
                         "toggle_zen" => {
@@ -3684,7 +4190,7 @@ impl ObsidianApp {
 
         // Dim blocking backdrop (absorbs clicks/drags/scrolls without discarding unsaved edits)
         let screen_rect = ctx.content_rect();
-        egui::Area::new(egui::Id::unique("macros_modal_backdrop"))
+        egui::Area::new(self.win_id("macros_modal_backdrop"))
             .order(egui::Order::Middle)
             .fixed_pos(screen_rect.min)
             .default_size(screen_rect.size())
@@ -3698,6 +4204,7 @@ impl ObsidianApp {
             });
 
         egui::Window::new("∑ 自定义 LaTeX 宏")
+            .id(self.win_id("macros_modal"))
             .open(&mut open)
             .order(egui::Order::Foreground)
             .resizable(true)
@@ -3823,6 +4330,7 @@ impl ObsidianApp {
         let palette = self.palette.clone();
 
         egui::Window::new("未保存的修改")
+            .id(self.win_id("close_tab_confirm_modal"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -3884,23 +4392,109 @@ impl ObsidianApp {
                 });
             });
     }
-}
+    fn render_close_window_confirm_modal(&mut self, ctx: &egui::Context) {
+        if !self.pending_close_window {
+            return;
+        }
+        let dirty_count = self.tabs.iter().filter(|t| t.is_dirty()).count();
+        if dirty_count == 0 {
+            self.pending_close_window = false;
+            self.close_confirmed = true;
+            return;
+        }
+        let palette = self.palette.clone();
+        let vault_name = self
+            .vault_root
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("当前仓库")
+            .to_string();
 
-impl eframe::App for ObsidianApp {
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_watcher();
+        egui::Window::new("未保存的修改")
+            .id(self.win_id("close_window_confirm_modal"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.bg_elevated)
+                    .stroke(Stroke::new(1.0, palette.border_strong))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(18))
+                    .shadow(palette.popup_shadow()),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "“{vault_name}” 还有 {dirty_count} 个未保存的文件，是否保存后关闭当前窗口？"
+                    ))
+                    .size(13.5)
+                    .color(palette.text_primary),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    let save_btn = egui::Button::new(
+                        RichText::new("全部保存并关闭")
+                            .size(12.5)
+                            .strong()
+                            .color(palette.accent_fg),
+                    )
+                    .fill(palette.accent)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(112.0, 30.0));
+                    if ui.add(save_btn).clicked() {
+                        for i in 0..self.tabs.len() {
+                            if self.tabs[i].is_dirty() {
+                                self.save_tab(i);
+                            }
+                        }
+                        if !self.has_dirty_tabs() {
+                            self.pending_close_window = false;
+                            self.pending_close_tab = None;
+                            self.close_confirmed = true;
+                        }
+                    }
+                    let discard_btn = egui::Button::new(
+                        RichText::new("不保存并关闭").size(12.5).color(palette.danger),
+                    )
+                    .fill(palette.danger.gamma_multiply(0.12))
+                    .stroke(Stroke::new(1.0, palette.danger.gamma_multiply(0.4)))
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(96.0, 30.0));
+                    if ui.add(discard_btn).clicked() {
+                        self.pending_close_window = false;
+                        self.pending_close_tab = None;
+                        self.close_confirmed = true;
+                    }
+                    let cancel_btn = egui::Button::new(
+                        RichText::new("取消")
+                            .size(12.5)
+                            .color(palette.text_secondary),
+                    )
+                    .fill(palette.bg_input)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(64.0, 30.0));
+                    if ui.add(cancel_btn).clicked() {
+                        self.pending_close_window = false;
+                        self.focus_active_editor();
+                    }
+                });
+            });
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
+    fn render_ui(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        self.sync_shared_settings();
         if !self.theme_applied {
-            self.palette.apply_to_ctx(&ctx);
+            self.palette.apply_to_ctx(ctx);
             self.theme_applied = true;
         }
 
         self.math_renderer.begin_frame();
-        self.media_renderer.begin_frame(&ctx);
-        self.handle_global_shortcuts(&ctx);
+        self.media_renderer.begin_frame(ctx);
+        self.handle_global_shortcuts(ctx);
 
         let palette = self.palette.clone();
         let active_path: Option<PathBuf> =
@@ -3914,7 +4508,7 @@ impl eframe::App for ObsidianApp {
 
         // Far-left Activity Rail (hidden in Zen Mode)
         if !self.config.zen_mode {
-            egui::Panel::left("activity_rail")
+            egui::Panel::left(self.win_id("activity_rail"))
                 .resizable(false)
                 .exact_size(46.0)
                 .frame(egui::Frame::new().fill(palette.bg_rail))
@@ -3929,7 +4523,7 @@ impl eframe::App for ObsidianApp {
         }
 
         // Bottom status bar
-        egui::Panel::bottom("status_bar")
+        egui::Panel::bottom(self.win_id("status_bar"))
             .frame(egui::Frame::new().fill(palette.bg_sidebar))
             .show(ui, |ui| {
                 let rect = ui.max_rect();
@@ -3943,7 +4537,7 @@ impl eframe::App for ObsidianApp {
         // Left collapsible file tree / full-text search sidebar
         if self.config.sidebar_open && !self.config.zen_mode {
             let mut tree_actions = Vec::new();
-            egui::Panel::left("sidebar")
+            egui::Panel::left(self.win_id("sidebar"))
                 .resizable(true)
                 .default_size(self.config.sidebar_width)
                 .size_range(190.0..=420.0)
@@ -4011,7 +4605,7 @@ impl eframe::App for ObsidianApp {
         }
 
         // Top unified tab bar
-        egui::Panel::top("tab_bar")
+        egui::Panel::top(self.win_id("tab_bar"))
             .frame(egui::Frame::new().fill(palette.bg_tabbar))
             .show(ui, |ui| {
                 self.render_tab_bar(ui);
@@ -4019,7 +4613,7 @@ impl eframe::App for ObsidianApp {
 
         // Right collapsible outline / TOC panel
         if self.config.outline_open && !self.config.zen_mode {
-            egui::Panel::right("outline_panel")
+            egui::Panel::right(self.win_id("outline_panel"))
                 .resizable(true)
                 .default_size(self.config.outline_width)
                 .size_range(170.0..=340.0)
@@ -4050,7 +4644,8 @@ impl eframe::App for ObsidianApp {
         let blocking_modal_open = self.show_macros_modal
             || self.show_quick_switcher
             || self.show_export_pdf_modal
-            || self.pending_close_tab.is_some();
+            || self.pending_close_tab.is_some()
+            || self.pending_close_window;
         let any_modal_open = blocking_modal_open || self.show_find_bar;
 
         let mut pdf_state_to_persist: Option<(PathBuf, PdfReadingState)> = None;
@@ -4150,7 +4745,7 @@ impl eframe::App for ObsidianApp {
                                 }
 
                                 let editor_id =
-                                    egui::Id::unique(("live_preview_editor", &tab_path));
+                                    egui::Id::unique(("live_preview_editor", self.viewport_id, &tab_path));
                                 let mut extra = crate::editor::EditorExtra {
                                     doc_path: Some(&tab_path),
                                     vault_root: vault_root_clone.as_deref(),
@@ -4256,21 +4851,19 @@ impl eframe::App for ObsidianApp {
                 }
             });
 
-        let mut config_dirty = false;
-        if let Some((pdf_path, state)) = pdf_state_to_persist {
-            self.config.pdf_positions.insert(pdf_path, state);
-            config_dirty = true;
-        }
-        if let Some((md_path, state)) = markdown_state_to_persist {
-            if state.is_initial() {
-                self.config.markdown_positions.remove(&md_path);
-            } else {
-                self.config.markdown_positions.insert(md_path, state);
+        if pdf_state_to_persist.is_some() || markdown_state_to_persist.is_some() {
+            let mut s = self.shared.lock().unwrap();
+            if let Some((pdf_path, state)) = pdf_state_to_persist {
+                s.config.pdf_positions.insert(pdf_path, state);
             }
-            config_dirty = true;
-        }
-        if config_dirty {
-            self.config.save();
+            if let Some((md_path, state)) = markdown_state_to_persist {
+                if state.is_initial() {
+                    s.config.markdown_positions.remove(&md_path);
+                } else {
+                    s.config.markdown_positions.insert(md_path, state);
+                }
+            }
+            s.config.save();
         }
         if do_save_active {
             self.save_active_tab();
@@ -4283,12 +4876,13 @@ impl eframe::App for ObsidianApp {
             self.handle_markdown_link(&target, is_wikilink);
         }
 
-        self.render_appearance_popover(&ctx);
-        self.render_quick_switcher(&ctx);
-        self.render_macros_modal(&ctx);
-        self.render_export_pdf_modal(&ctx);
-        self.render_close_confirm_modal(&ctx);
-        self.render_drag_preview(&ctx);
+        self.render_appearance_popover(ctx);
+        self.render_quick_switcher(ctx);
+        self.render_macros_modal(ctx);
+        self.render_export_pdf_modal(ctx);
+        self.render_close_confirm_modal(ctx);
+        self.render_close_window_confirm_modal(ctx);
+        self.render_drag_preview(ctx);
 
         if !self.perf_logged {
             self.perf_logged = true;
@@ -4303,9 +4897,96 @@ impl eframe::App for ObsidianApp {
             }
         }
     }
+}
+
+impl eframe::App for ObsidianApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(root) = &mut self.root_window {
+            root.poll_watcher();
+        }
+        for child in &self.children {
+            child.window.lock().unwrap().poll_watcher();
+        }
+        self.process_shared_requests(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.process_shared_requests(&ctx);
+
+        let close_root_req = ctx.input(|i| i.viewport().close_requested());
+        let mut close_root_now = false;
+
+        if let Some(root) = &mut self.root_window {
+            if close_root_req && !root.close_confirmed {
+                if root.has_dirty_tabs() {
+                    root.pending_close_window = true;
+                    ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::CancelClose);
+                } else {
+                    root.close_confirmed = true;
+                }
+            }
+            if !root.close_confirmed {
+                root.render_ui(&ctx, ui);
+            }
+            if root.close_confirmed {
+                close_root_now = true;
+            }
+        }
+
+        if close_root_now {
+            if let Some(mut root) = self.root_window.take() {
+                root.finalize_close(&ctx);
+            }
+            if !self.children.is_empty() {
+                ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(false));
+            } else {
+                self.exiting = true;
+                if !close_root_req {
+                    ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+                    ctx.request_repaint_of(ViewportId::ROOT);
+                }
+            }
+        }
+
+        self.register_child_viewports(&ctx);
+    }
 
     fn on_exit(&mut self) {
-        self.save_config();
+        if self.exiting {
+            return;
+        }
+        let mut s = self.shared.lock().unwrap();
+        let mut open_vaults = Vec::new();
+        if let Some(root) = &self.root_window {
+            root.sync_reading_positions_into(&mut s.config);
+            if let Some(ref vr) = root.vault_root {
+                let state = VaultState {
+                    open_tabs: root.tabs.iter().map(|t| t.path.clone()).collect(),
+                    active_tab: root.tabs.get(root.active_tab_idx).map(|t| t.path.clone()),
+                };
+                s.config.set_vault_state(vr.clone(), state);
+                open_vaults.push(vr.clone());
+            }
+        }
+        for child in &self.children {
+            let win = child.window.lock().unwrap();
+            win.sync_reading_positions_into(&mut s.config);
+            if let Some(ref vr) = win.vault_root {
+                let state = VaultState {
+                    open_tabs: win.tabs.iter().map(|t| t.path.clone()).collect(),
+                    active_tab: win.tabs.get(win.active_tab_idx).map(|t| t.path.clone()),
+                };
+                s.config.set_vault_state(vr.clone(), state);
+                open_vaults.push(vr.clone());
+            }
+        }
+        if !open_vaults.is_empty() {
+            s.config.open_vaults = open_vaults.clone();
+            s.config.vault_path = Some(open_vaults[0].clone());
+        }
+        s.config.save();
     }
 }
 
@@ -4326,9 +5007,11 @@ fn parse_pdf_page_anchor(frag: &str) -> Option<usize> {
     first_part.parse::<usize>().ok().filter(|&n| n >= 1)
 }
 
-impl ObsidianApp {
+impl VaultWindow {
     fn render_drag_preview(&self, ctx: &egui::Context) {
-        let Some(item) = egui::DragAndDrop::payload::<DraggedTreeItem>(ctx) else {
+        let Some(item) = egui::DragAndDrop::payload::<DraggedTreeItem>(ctx)
+            .filter(|it| it.source_viewport == self.viewport_id)
+        else {
             return;
         };
         let Some(pos) = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()))
@@ -4348,7 +5031,7 @@ impl ObsidianApp {
         } else {
             Icon::File
         };
-        egui::Area::new(egui::Id::unique("tree_drag_preview"))
+        egui::Area::new(self.win_id("tree_drag_preview"))
             .order(egui::Order::Tooltip)
             .interactable(false)
             .fixed_pos(pos + Vec2::new(14.0, 12.0))
@@ -4746,6 +5429,7 @@ impl ObsidianApp {
             .unwrap_or_else(|| "未命名笔记".to_string());
 
         egui::Window::new("导出为 PDF")
+            .id(self.win_id("export_pdf_modal"))
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
@@ -4972,5 +5656,63 @@ mod tests {
             target_dir_label(Path::new("/vault/docs"), Some(Path::new("/vault"))),
             "docs"
         );
+    }
+
+    #[test]
+    fn resolves_initial_vaults_and_titles() {
+        let dir = std::env::temp_dir().join(format!("obsidian_rs_mv_{}", std::process::id()));
+        let va = dir.join("Alpha");
+        let vb = dir.join("Beta");
+        let missing = dir.join("Missing");
+        let _ = std::fs::create_dir_all(&va);
+        let _ = std::fs::create_dir_all(&vb);
+        let va_canon = std::fs::canonicalize(&va).unwrap_or_else(|_| va.clone());
+        let vb_canon = std::fs::canonicalize(&vb).unwrap_or_else(|_| vb.clone());
+
+        let mut cfg = AppConfig::default();
+        cfg.open_vaults = vec![va.clone(), missing, va.clone(), vb.clone()];
+        assert_eq!(
+            resolve_initial_vaults(None, &cfg),
+            vec![va_canon.clone(), vb_canon.clone()]
+        );
+        assert_eq!(
+            resolve_initial_vaults(Some(vb.clone()), &cfg),
+            vec![vb.clone()]
+        );
+
+        cfg.open_vaults.clear();
+        cfg.vault_path = Some(va.clone());
+        assert_eq!(resolve_initial_vaults(None, &cfg), vec![va_canon]);
+        assert_eq!(vault_window_title(&vb), "Beta — Obsidian-RS");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_viewport_preserves_remaining_or_last_vault() {
+        let mut s = SharedAppState {
+            config: AppConfig::default(),
+            available_fonts: Vec::new(),
+            loaded_fonts: HashSet::new(),
+            open_vault_map: vec![
+                (ViewportId::ROOT, PathBuf::from("/vault/a")),
+                (ViewportId::from_hash_of("v1"), PathBuf::from("/vault/b")),
+            ],
+            open_requests: Vec::new(),
+            focus_requests: Vec::new(),
+            closed_viewports: Vec::new(),
+            settings_rev: 0,
+        };
+        let v1 = ViewportId::from_hash_of("v1");
+        assert_eq!(s.find_viewport_for_vault(Path::new("/vault/b")), Some(v1));
+
+        s.remove_viewport(ViewportId::ROOT, Some(PathBuf::from("/vault/a")));
+        assert_eq!(s.config.open_vaults, vec![PathBuf::from("/vault/b")]);
+        assert_eq!(s.config.vault_path, Some(PathBuf::from("/vault/b")));
+
+        s.remove_viewport(v1, Some(PathBuf::from("/vault/b")));
+        assert!(s.open_vault_map.is_empty());
+        assert_eq!(s.config.open_vaults, vec![PathBuf::from("/vault/b")]);
+        assert_eq!(s.config.vault_path, Some(PathBuf::from("/vault/b")));
     }
 }

@@ -32,6 +32,7 @@ pub struct DraggedTreeItem {
     pub path: PathBuf,
     pub name: String,
     pub is_dir: bool,
+    pub source_viewport: egui::ViewportId,
 }
 
 #[derive(Debug, Clone)]
@@ -285,7 +286,8 @@ impl FileTree {
 
         let mut drag_ctx = DragContext {
             ptr_pos: ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos())),
-            internal_drag: egui::DragAndDrop::payload::<DraggedTreeItem>(ui.ctx()),
+            internal_drag: egui::DragAndDrop::payload::<DraggedTreeItem>(ui.ctx())
+                .filter(|it| it.source_viewport == ui.ctx().viewport_id()),
             external_hovering: ui.input(|i| !i.raw.hovered_files.is_empty()),
             external_dropped: ui.input(|i| {
                 i.raw
@@ -727,6 +729,7 @@ impl FileTree {
             path: node.path.clone(),
             name: node.name.clone(),
             is_dir: node.is_dir,
+            source_viewport: ui.ctx().viewport_id(),
         });
 
         let hit_rect = rect.intersect(ui.clip_rect());
@@ -1371,6 +1374,7 @@ mod tests {
                 path: nested_md.clone(),
                 name: "nested.md".to_string(),
                 is_dir: false,
+                source_viewport: egui::ViewportId::ROOT,
             },
         );
         let acts = run_tree_frame(
@@ -1405,6 +1409,7 @@ mod tests {
                 path: nested_md.clone(),
                 name: "nested.md".to_string(),
                 is_dir: false,
+                source_viewport: egui::ViewportId::ROOT,
             },
         );
         let acts = run_tree_frame(
@@ -1442,6 +1447,7 @@ mod tests {
                 path: root_md.clone(),
                 name: "root.md".to_string(),
                 is_dir: false,
+                source_viewport: egui::ViewportId::ROOT,
             },
         );
         let tab_bar_pos = Pos2::new(600.0, 20.0);

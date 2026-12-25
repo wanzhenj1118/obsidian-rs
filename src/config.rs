@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -62,10 +62,19 @@ impl MarkdownReadingState {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct VaultState {
+    pub open_tabs: Vec<PathBuf>,
+    pub active_tab: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub vault_path: Option<PathBuf>,
+    pub open_vaults: Vec<PathBuf>,
+    pub vault_states: HashMap<PathBuf, VaultState>,
     pub open_tabs: Vec<PathBuf>,
     pub active_tab: Option<PathBuf>,
     pub pdf_positions: HashMap<PathBuf, PdfReadingState>,
@@ -89,6 +98,8 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             vault_path: None,
+            open_vaults: Vec::new(),
+            vault_states: HashMap::new(),
             open_tabs: Vec::new(),
             active_tab: None,
             pdf_positions: HashMap::new(),
@@ -136,5 +147,72 @@ impl AppConfig {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(path, json);
         }
+    }
+
+    pub fn vault_state_for(&self, vault_root: &Path) -> VaultState {
+        if let Some(state) = self.vault_states.get(vault_root) {
+            return state.clone();
+        }
+        let legacy_matches = self
+            .vault_path
+            .as_deref()
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+            .is_some_and(|p| p == vault_root);
+        if legacy_matches {
+            VaultState {
+                open_tabs: self.open_tabs.clone(),
+                active_tab: self.active_tab.clone(),
+            }
+        } else {
+            VaultState::default()
+        }
+    }
+
+    pub fn set_vault_state(&mut self, vault_root: PathBuf, state: VaultState) {
+        self.vault_path = Some(vault_root.clone());
+        self.open_tabs = state.open_tabs.clone();
+        self.active_tab = state.active_tab.clone();
+        self.vault_states.insert(vault_root, state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vault_state_falls_back_to_legacy_fields_only_for_matching_vault() {
+        let dir = std::env::temp_dir().join(format!("obsidian_rs_cfg_{}", std::process::id()));
+        let vault_a = dir.join("a");
+        let vault_b = dir.join("b");
+        let _ = std::fs::create_dir_all(&vault_a);
+        let _ = std::fs::create_dir_all(&vault_b);
+        let vault_a_canon = std::fs::canonicalize(&vault_a).unwrap_or_else(|_| vault_a.clone());
+        let vault_b_canon = std::fs::canonicalize(&vault_b).unwrap_or_else(|_| vault_b.clone());
+
+        let mut cfg = AppConfig::default();
+        cfg.vault_path = Some(vault_a_canon.clone());
+        cfg.open_tabs = vec![vault_a_canon.join("note.md")];
+        cfg.active_tab = Some(vault_a_canon.join("note.md"));
+
+        assert_eq!(
+            cfg.vault_state_for(&vault_a_canon).open_tabs,
+            vec![vault_a_canon.join("note.md")]
+        );
+        assert!(cfg.vault_state_for(&vault_b_canon).open_tabs.is_empty());
+
+        cfg.set_vault_state(
+            vault_b_canon.clone(),
+            VaultState {
+                open_tabs: vec![vault_b_canon.join("b.md")],
+                active_tab: Some(vault_b_canon.join("b.md")),
+            },
+        );
+        assert_eq!(
+            cfg.vault_state_for(&vault_b_canon).open_tabs,
+            vec![vault_b_canon.join("b.md")]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

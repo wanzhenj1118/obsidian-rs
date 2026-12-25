@@ -13,14 +13,18 @@ pub enum WatchEvent {
 }
 
 /// Manages a recursive FSEvents watcher on the active vault with debouncing.
-/// Calls `ctx.request_repaint()` only when events actually arrive -> 0.0% idle CPU.
+/// Calls `ctx.request_repaint_of(viewport_id)` only when events actually arrive -> 0.0% idle CPU.
 pub struct VaultWatcher {
     _watcher: RecommendedWatcher,
     rx: Receiver<WatchEvent>,
 }
 
 impl VaultWatcher {
-    pub fn start(vault_root: &Path, ctx: egui::Context) -> notify::Result<Self> {
+    pub fn start(
+        vault_root: &Path,
+        ctx: egui::Context,
+        viewport_id: egui::ViewportId,
+    ) -> notify::Result<Self> {
         let (raw_tx, raw_rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
         let (out_tx, out_rx): (Sender<WatchEvent>, Receiver<WatchEvent>) = mpsc::channel();
 
@@ -65,7 +69,7 @@ impl VaultWatcher {
                                     woke = true;
                                 }
                                 if woke {
-                                    ctx.request_repaint();
+                                    ctx.request_repaint_of(viewport_id);
                                 }
                                 deadline = None;
                                 continue;
