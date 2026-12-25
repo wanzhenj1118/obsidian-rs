@@ -780,23 +780,27 @@ fn may_affect_macros(s: &str) -> bool {
 }
 
 pub fn clamp_char_boundary(rope: &Rope, byte_pos: usize) -> usize {
-    let mut b = byte_pos.min(rope.len_bytes());
     let total_bytes = rope.len_bytes();
+    let b = byte_pos.min(total_bytes);
     if b == total_bytes {
         return total_bytes;
     }
-    // ropey panics if converting non-char-boundary via byte_to_char; walk back up to 3 bytes.
-    while b > 0 {
-        let slice = rope.slice(..);
-        let chunk_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            slice.byte_to_char(b)
-        }));
-        if chunk_res.is_ok() {
-            return b;
-        }
-        b -= 1;
+    let (chunk, chunk_byte_start, _, _) = rope.chunk_at_byte(b);
+    let mut rel = b - chunk_byte_start;
+    while rel > 0 && !chunk.is_char_boundary(rel) {
+        rel -= 1;
     }
-    0
+    chunk_byte_start + rel
+}
+
+/// Advance past a backslash at `i` and the full UTF-8 character following it (if any).
+fn advance_escaped(s: &str, i: usize) -> usize {
+    if i + 1 < s.len() {
+        let ch = s[i + 1..].chars().next().unwrap();
+        i + 1 + ch.len_utf8()
+    } else {
+        i + 1
+    }
 }
 
 fn hash_str(s: &str) -> u64 {
@@ -1325,7 +1329,7 @@ fn find_closing_double_dollar(s: &str) -> Option<usize> {
     let mut i = 0;
     while i + 1 < bytes.len() {
         if bytes[i] == b'\\' {
-            i += 2;
+            i = advance_escaped(s, i);
             continue;
         }
         if bytes[i] == b'$' && bytes[i + 1] == b'$' {
@@ -1420,12 +1424,7 @@ pub(crate) fn parse_inlines(line: &str, start_offset: usize) -> Vec<InlineSpan> 
     while i < bytes.len() {
         match bytes[i] {
             b'\\' => {
-                if i + 1 < bytes.len() {
-                    let ch = line[i + 1..].chars().next().unwrap();
-                    i += 1 + ch.len_utf8();
-                } else {
-                    i += 1;
-                }
+                i = advance_escaped(line, i);
                 continue;
             }
             // Inline code `...`
@@ -1715,7 +1714,7 @@ fn find_closing_delim(line: &str, start: usize, delim: &[u8]) -> Option<usize> {
     let dlen = delim.len();
     while i + dlen <= bytes.len() {
         if bytes[i] == b'\\' {
-            i += 2;
+            i = advance_escaped(line, i);
             continue;
         }
         if bytes[i] == b'`' {
@@ -1738,7 +1737,7 @@ fn find_closing_single_emphasis(line: &str, start: usize, marker: u8) -> Option<
     let mut i = start;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
-            i += 2;
+            i = advance_escaped(line, i);
             continue;
         }
         if bytes[i] == b'`' {
@@ -1917,7 +1916,7 @@ fn find_inline_math_close(line: &str, start: usize) -> Option<usize> {
     let mut i = start;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
-            i += 2;
+            i = advance_escaped(line, i);
             continue;
         }
         if bytes[i] == b'$' {
@@ -1941,7 +1940,7 @@ fn parse_markdown_link(line: &str, start: usize) -> Option<(usize, usize, String
     while j < bytes.len() {
         match bytes[j] {
             b'\\' if j + 1 < bytes.len() => {
-                j += 2;
+                j = advance_escaped(line, j);
                 continue;
             }
             b'[' => return None,
@@ -1980,7 +1979,7 @@ fn parse_markdown_link(line: &str, start: usize) -> Option<(usize, usize, String
     while p < bytes.len() {
         let b = bytes[p];
         if b == b'\\' && p + 1 < bytes.len() {
-            p += 2;
+            p = advance_escaped(line, p);
             continue;
         }
         if let Some(q) = in_quote {
@@ -2281,5 +2280,54 @@ mod tests {
             .inlines
             .iter()
             .any(|s| matches!(&s.kind, InlineSpanKind::WikiLink { .. })));
+    }
+
+    #[test]
+    fn handles_backslash_before_multibyte_chars_in_inline_delimiters() {
+        let base = "**每个截断值都小于 $1$，为什么整个小数却等于 $1$？** 截断值是集合里的元素，上确界不必属于集合。";
+        let char_boundaries: Vec<usize> = base.char_indices().map(|(i, _)| i).collect();
+        for pos in char_boundaries {
+            let mut mutated = String::with_capacity(base.len() + 1);
+            mutated.push_str(&base[..pos]);
+            mutated.push('\\');
+            mutated.push_str(&base[pos..]);
+            let _ = Document::new(&mutated);
+        }
+
+        let cases = [
+            "**\\每**",
+            "***\\斜粗***",
+            "*\\斜*",
+            "__\\粗__",
+            "_\\斜_",
+            "~~\\删~~",
+            "[\\中文](https://example.com/\\中)",
+            "$\\中$",
+            "$$\\中$$",
+            "**结尾\\",
+            "*结尾\\",
+            "[结尾\\",
+        ];
+        for case in cases {
+            let _ = Document::new(case);
+        }
+    }
+
+    #[test]
+    fn clamp_char_boundary_snaps_mid_utf8_bytes_and_line_col_survives() {
+        let text = "前缀\n上确界不必属于集合。😀\n";
+        let doc = Document::new(text);
+        let yu_start = text.find('于').unwrap();
+        let emoji_start = text.find('😀').unwrap();
+
+        assert_eq!(clamp_char_boundary(&doc.rope, yu_start), yu_start);
+        assert_eq!(clamp_char_boundary(&doc.rope, yu_start + 1), yu_start);
+        assert_eq!(clamp_char_boundary(&doc.rope, yu_start + 2), yu_start);
+        assert_eq!(clamp_char_boundary(&doc.rope, yu_start + 3), yu_start + 3);
+        assert_eq!(clamp_char_boundary(&doc.rope, emoji_start + 1), emoji_start);
+        assert_eq!(clamp_char_boundary(&doc.rope, emoji_start + 3), emoji_start);
+        assert_eq!(clamp_char_boundary(&doc.rope, doc.len_bytes() + 10), doc.len_bytes());
+        assert_eq!(doc.line_col(yu_start + 1), (2, 7));
+        assert_eq!(clamp_char_boundary(&Rope::new(), 5), 0);
     }
 }
