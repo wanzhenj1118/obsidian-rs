@@ -100,14 +100,20 @@ pub fn export_markdown_to_pdf(
 #[cfg(target_os = "macos")]
 mod mac_pdf {
     use super::*;
+    use std::borrow::Cow;
+    use std::collections::HashMap;
     use std::ffi::{c_void, CString};
     use std::os::unix::ffi::OsStrExt;
 
     use crate::document::BlockKind;
+    use ratex_font::{katex_ttf_glyph_char, FontId};
     use ratex_layout::{layout as math_layout, to_display_list, validate_layout, LayoutOptions};
     use ratex_parser::parse as parse_tex;
-    use ratex_render::{render_to_png, RenderOptions};
-    use ratex_types::{Color as TexColor, MathStyle};
+    use ratex_types::{
+        display_item::{DisplayItem, DisplayList},
+        path_command::PathCommand,
+        Color as TexColor, MathStyle,
+    };
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -139,12 +145,24 @@ mod mac_pdf {
     type CGColorSpaceRef = *mut c_void;
     type CGColorRef = *mut c_void;
     type CGDataProviderRef = *mut c_void;
+    type CGFontRef = *mut c_void;
     type CGImageRef = *mut c_void;
+    type CGImageSourceRef = *mut c_void;
     type CTFontRef = *const c_void;
     type CTLineRef = *const c_void;
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CFRange {
+        location: isize,
+        length: isize,
+    }
+
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+    const K_CG_IMAGE_ALPHA_NONE: u32 = 0;
     const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
+    const K_CG_LINE_CAP_BUTT: i32 = 0;
     const K_CG_LINE_CAP_ROUND: i32 = 1;
     const K_CG_LINE_JOIN_ROUND: i32 = 1;
 
@@ -178,6 +196,9 @@ mod mac_pdf {
             key: *const c_void,
             value: *const c_void,
         );
+        fn CFDictionaryGetValue(dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+        fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
+        fn CFEqual(cf1: *const c_void, cf2: *const c_void) -> u8;
         fn CFAttributedStringCreate(
             alloc: CFAllocatorRef,
             str_ref: CFStringRef,
@@ -216,7 +237,15 @@ mod mac_pdf {
         fn CGColorCreate(space: CGColorSpaceRef, components: *const f64) -> CGColorRef;
         fn CGColorRelease(color: CGColorRef);
         fn CGDataProviderCreateWithCFData(data: CFDataRef) -> CGDataProviderRef;
+        fn CGDataProviderCreateWithData(
+            info: *mut c_void,
+            data: *const c_void,
+            size: usize,
+            release_data: Option<unsafe extern "C" fn(*mut c_void, *const c_void, usize)>,
+        ) -> CGDataProviderRef;
         fn CGDataProviderRelease(provider: CGDataProviderRef);
+        fn CGFontCreateWithDataProvider(provider: CGDataProviderRef) -> CGFontRef;
+        fn CGFontRelease(font: CGFontRef);
         fn CGImageCreate(
             width: usize,
             height: usize,
@@ -230,6 +259,14 @@ mod mac_pdf {
             should_interpolate: bool,
             intent: i32,
         ) -> CGImageRef;
+        fn CGImageCreateWithJPEGDataProvider(
+            source: CGDataProviderRef,
+            decode: *const f64,
+            should_interpolate: bool,
+            intent: i32,
+        ) -> CGImageRef;
+        fn CGImageGetWidth(image: CGImageRef) -> usize;
+        fn CGImageGetHeight(image: CGImageRef) -> usize;
         fn CGImageRelease(image: CGImageRef);
 
         fn CGContextRelease(ctx: CGContextRef);
@@ -249,6 +286,16 @@ mod mac_pdf {
         fn CGContextBeginPath(ctx: CGContextRef);
         fn CGContextMoveToPoint(ctx: CGContextRef, x: f64, y: f64);
         fn CGContextAddLineToPoint(ctx: CGContextRef, x: f64, y: f64);
+        fn CGContextAddQuadCurveToPoint(ctx: CGContextRef, cpx: f64, cpy: f64, x: f64, y: f64);
+        fn CGContextAddCurveToPoint(
+            ctx: CGContextRef,
+            cp1x: f64,
+            cp1y: f64,
+            cp2x: f64,
+            cp2y: f64,
+            x: f64,
+            y: f64,
+        );
         fn CGContextAddArc(
             ctx: CGContextRef,
             x: f64,
@@ -261,12 +308,31 @@ mod mac_pdf {
         fn CGContextAddEllipseInRect(ctx: CGContextRef, rect: CGRect);
         fn CGContextClosePath(ctx: CGContextRef);
         fn CGContextFillPath(ctx: CGContextRef);
+        fn CGContextEOFillPath(ctx: CGContextRef);
         fn CGContextStrokePath(ctx: CGContextRef);
         fn CGContextFillRect(ctx: CGContextRef, rect: CGRect);
         fn CGContextStrokeRect(ctx: CGContextRef, rect: CGRect);
         fn CGContextDrawImage(ctx: CGContextRef, rect: CGRect, image: CGImageRef);
         fn CGContextSetTextPosition(ctx: CGContextRef, x: f64, y: f64);
         fn CGContextSetTextMatrix(ctx: CGContextRef, t: CGAffineTransform);
+    }
+
+    #[link(name = "ImageIO", kind = "framework")]
+    unsafe extern "C" {
+        static kCGImagePropertyOrientation: *const c_void;
+        static kCGImagePropertyColorModel: *const c_void;
+        static kCGImagePropertyColorModelRGB: *const c_void;
+        static kCGImagePropertyColorModelGray: *const c_void;
+
+        fn CGImageSourceCreateWithData(
+            data: CFDataRef,
+            options: CFDictionaryRef,
+        ) -> CGImageSourceRef;
+        fn CGImageSourceCopyPropertiesAtIndex(
+            isrc: CGImageSourceRef,
+            index: usize,
+            options: CFDictionaryRef,
+        ) -> CFDictionaryRef;
     }
 
     #[repr(C)]
@@ -287,6 +353,12 @@ mod mac_pdf {
             size: f64,
             matrix: *const CGAffineTransform,
         ) -> CTFontRef;
+        fn CTFontCreateWithGraphicsFont(
+            graphics_font: CGFontRef,
+            size: f64,
+            matrix: *const CGAffineTransform,
+            attributes: *const c_void,
+        ) -> CTFontRef;
         fn CTFontCreateCopyWithSymbolicTraits(
             font: CTFontRef,
             size: f64,
@@ -294,6 +366,24 @@ mod mac_pdf {
             sym_trait_value: u32,
             sym_trait_mask: u32,
         ) -> CTFontRef;
+        fn CTFontCreateForString(
+            current_font: CTFontRef,
+            string: CFStringRef,
+            range: CFRange,
+        ) -> CTFontRef;
+        fn CTFontGetGlyphsForCharacters(
+            font: CTFontRef,
+            characters: *const u16,
+            glyphs: *mut u16,
+            count: isize,
+        ) -> bool;
+        fn CTFontDrawGlyphs(
+            font: CTFontRef,
+            glyphs: *const u16,
+            positions: *const CGPoint,
+            count: usize,
+            context: CGContextRef,
+        );
         fn CTLineCreateWithAttributedString(attr_str: CFAttributedStringRef) -> CTLineRef;
         fn CTLineGetTypographicBounds(
             line: CTLineRef,
@@ -324,22 +414,179 @@ mod mac_pdf {
         )
     }
 
-    struct MathRaster {
-        w_px: u32,
-        h_px: u32,
-        rgba: Vec<u8>,
+    fn katex_ttf_filename(font_id: FontId) -> Option<&'static str> {
+        match font_id {
+            FontId::MainRegular => Some("KaTeX_Main-Regular.ttf"),
+            FontId::MainBold => Some("KaTeX_Main-Bold.ttf"),
+            FontId::MainItalic => Some("KaTeX_Main-Italic.ttf"),
+            FontId::MainBoldItalic => Some("KaTeX_Main-BoldItalic.ttf"),
+            FontId::MathItalic => Some("KaTeX_Math-Italic.ttf"),
+            FontId::MathBoldItalic => Some("KaTeX_Math-BoldItalic.ttf"),
+            FontId::AmsRegular => Some("KaTeX_AMS-Regular.ttf"),
+            FontId::CaligraphicRegular => Some("KaTeX_Caligraphic-Regular.ttf"),
+            FontId::FrakturRegular => Some("KaTeX_Fraktur-Regular.ttf"),
+            FontId::FrakturBold => Some("KaTeX_Fraktur-Bold.ttf"),
+            FontId::SansSerifRegular => Some("KaTeX_SansSerif-Regular.ttf"),
+            FontId::SansSerifBold => Some("KaTeX_SansSerif-Bold.ttf"),
+            FontId::SansSerifItalic => Some("KaTeX_SansSerif-Italic.ttf"),
+            FontId::ScriptRegular => Some("KaTeX_Script-Regular.ttf"),
+            FontId::TypewriterRegular => Some("KaTeX_Typewriter-Regular.ttf"),
+            FontId::Size1Regular => Some("KaTeX_Size1-Regular.ttf"),
+            FontId::Size2Regular => Some("KaTeX_Size2-Regular.ttf"),
+            FontId::Size3Regular => Some("KaTeX_Size3-Regular.ttf"),
+            FontId::Size4Regular => Some("KaTeX_Size4-Regular.ttf"),
+            FontId::CjkRegular | FontId::CjkFallback | FontId::EmojiFallback => None,
+        }
+    }
+
+    struct MathFontCache {
+        cg_fonts: HashMap<FontId, Option<CGFontRef>>,
+        ct_fonts: HashMap<(FontId, u32), CTFontRef>,
+        fallback_fonts: HashMap<u32, CTFontRef>,
+    }
+
+    impl MathFontCache {
+        fn new() -> Self {
+            Self {
+                cg_fonts: HashMap::new(),
+                ct_fonts: HashMap::new(),
+                fallback_fonts: HashMap::new(),
+            }
+        }
+
+        fn cg_font(&mut self, font_id: FontId) -> Option<CGFontRef> {
+            if let Some(&cached) = self.cg_fonts.get(&font_id) {
+                return cached;
+            }
+            let font_opt = katex_ttf_filename(font_id)
+                .and_then(ratex_katex_fonts::ttf_bytes)
+                .and_then(|bytes| unsafe {
+                    let prov = match bytes {
+                        Cow::Borrowed(static_bytes) => CGDataProviderCreateWithData(
+                            std::ptr::null_mut(),
+                            static_bytes.as_ptr() as *const c_void,
+                            static_bytes.len(),
+                            None,
+                        ),
+                        Cow::Owned(owned) => {
+                            let cf = CFDataCreate(
+                                std::ptr::null(),
+                                owned.as_ptr(),
+                                owned.len() as isize,
+                            );
+                            if cf.is_null() {
+                                return None;
+                            }
+                            let p = CGDataProviderCreateWithCFData(cf);
+                            CFRelease(cf);
+                            p
+                        }
+                    };
+                    if prov.is_null() {
+                        return None;
+                    }
+                    let cg = CGFontCreateWithDataProvider(prov);
+                    CGDataProviderRelease(prov);
+                    if cg.is_null() { None } else { Some(cg) }
+                });
+            self.cg_fonts.insert(font_id, font_opt);
+            font_opt
+        }
+
+        fn ct_font(&mut self, font_id: FontId, size_pt: f64) -> Option<CTFontRef> {
+            let size_key = (size_pt.max(0.1) * 100.0).round() as u32;
+            if let Some(&cached) = self.ct_fonts.get(&(font_id, size_key)) {
+                return Some(cached);
+            }
+            let cg = self.cg_font(font_id)?;
+            let ct = unsafe {
+                CTFontCreateWithGraphicsFont(
+                    cg,
+                    size_key as f64 / 100.0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            };
+            if ct.is_null() {
+                return None;
+            }
+            self.ct_fonts.insert((font_id, size_key), ct);
+            Some(ct)
+        }
+
+        fn fallback_base_font(&mut self, size_pt: f64, prefer_serif: bool) -> CTFontRef {
+            let size_key = ((size_pt.max(0.1) * 100.0).round() as u32)
+                | if prefer_serif { 0x8000_0000 } else { 0 };
+            if let Some(&cached) = self.fallback_fonts.get(&size_key) {
+                return cached;
+            }
+            let real_size = (size_key & 0x7FFF_FFFF) as f64 / 100.0;
+            let family = if prefer_serif { "Songti SC" } else { "PingFang SC" };
+            unsafe {
+                let name = cf_str(family);
+                let mut font = CTFontCreateWithName(name, real_size, std::ptr::null());
+                CFRelease(name);
+                if font.is_null() {
+                    let fb = cf_str("Helvetica");
+                    font = CTFontCreateWithName(fb, real_size, std::ptr::null());
+                    CFRelease(fb);
+                }
+                if !font.is_null() {
+                    self.fallback_fonts.insert(size_key, font);
+                }
+                font
+            }
+        }
+    }
+
+    impl Drop for MathFontCache {
+        fn drop(&mut self) {
+            unsafe {
+                for (_, ct) in self.ct_fonts.drain() {
+                    if !ct.is_null() {
+                        CFRelease(ct);
+                    }
+                }
+                for (_, ct) in self.fallback_fonts.drain() {
+                    if !ct.is_null() {
+                        CFRelease(ct);
+                    }
+                }
+                for (_, cg_opt) in self.cg_fonts.drain() {
+                    if let Some(cg) = cg_opt {
+                        CGFontRelease(cg);
+                    }
+                }
+            }
+        }
+    }
+
+    struct MathVector {
+        dlist: DisplayList,
+        em_pt: f64,
+        pad_pt: f64,
         w_pt: f64,
         h_pt: f64,
         depth_pt: f64,
     }
 
-    fn render_math_raster(
+    impl MathVector {
+        fn scale_by(&mut self, scale: f64) {
+            self.em_pt *= scale;
+            self.pad_pt *= scale;
+            self.w_pt *= scale;
+            self.h_pt *= scale;
+            self.depth_pt *= scale;
+        }
+    }
+
+    fn render_math_vector(
         tex: &str,
         macros: &MacroRegistry,
         font_size_pt: f64,
         display: bool,
         ink: Color32,
-    ) -> Result<MathRaster, String> {
+    ) -> Result<MathVector, String> {
         let expanded = macros.expand_formula(tex);
         let nodes = parse_tex(&expanded).map_err(|e| format!("{e:?}"))?;
         let opts = LayoutOptions::default()
@@ -357,49 +604,86 @@ mod mac_pdf {
         let lbox = math_layout(&nodes, &opts);
         validate_layout(&lbox).map_err(|e| format!("{e:?}"))?;
         let dlist = to_display_list(&lbox);
-        let dpr = 4.0f32;
-        let pad_pt = if display { 3.0f32 } else { 1.0f32 };
-        let fs = font_size_pt as f32;
-        let png_bytes = render_to_png(
-            &dlist,
-            &RenderOptions {
-                font_size: fs,
-                padding: pad_pt,
-                background_color: TexColor::new(0.0, 0.0, 0.0, 0.0),
-                font_dir: String::new(),
-                device_pixel_ratio: dpr,
-            },
-        )
-        .map_err(|e| format!("{e:?}"))?;
-
-        let mut decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
-        decoder.set_transformations(png::Transformations::normalize_to_color8());
-        let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
-        let mut buf = vec![0u8; reader.output_buffer_size()];
-        let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
-        let w_px = info.width;
-        let h_px = info.height;
-        let bytes = &buf[..info.buffer_size()];
-        let rgba = match info.color_type {
-            png::ColorType::Rgba => bytes.to_vec(),
-            png::ColorType::Rgb => bytes
-                .chunks_exact(3)
-                .flat_map(|c| [c[0], c[1], c[2], 255])
-                .collect(),
-            _ => return Err("不支持的公式位图格式".to_string()),
-        };
-        let w_pt = (w_px as f64) / (dpr as f64);
-        let h_pt = (h_px as f64) / (dpr as f64);
-        let ascent_pt = (dlist.height as f64 * font_size_pt) + pad_pt as f64;
-        let depth_pt = (h_pt - ascent_pt).max(0.0);
-        Ok(MathRaster {
-            w_px,
-            h_px,
-            rgba,
+        let pad_pt = if display { 3.0 } else { 1.0 };
+        let em_pt = font_size_pt;
+        let w_pt = dlist.width * em_pt + pad_pt * 2.0;
+        let h_pt = (dlist.height + dlist.depth) * em_pt + pad_pt * 2.0;
+        let depth_pt = dlist.depth * em_pt + pad_pt;
+        Ok(MathVector {
+            dlist,
+            em_pt,
+            pad_pt,
             w_pt,
             h_pt,
             depth_pt,
         })
+    }
+
+    fn try_load_jpeg_passthrough(path: &Path) -> Option<(CGImageRef, usize, usize)> {
+        let bytes = std::fs::read(path).ok()?;
+        // JPEG magic bytes (SOI + marker prefix)
+        if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 || bytes[2] != 0xFF {
+            return None;
+        }
+        unsafe {
+            let cf_data = CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize);
+            if cf_data.is_null() {
+                return None;
+            }
+            let src = CGImageSourceCreateWithData(cf_data, std::ptr::null());
+            if src.is_null() {
+                CFRelease(cf_data);
+                return None;
+            }
+            let props = CGImageSourceCopyPropertiesAtIndex(src, 0, std::ptr::null());
+            CFRelease(src);
+            let mut safe_to_passthrough = true;
+            if !props.is_null() {
+                let orient_ref = CFDictionaryGetValue(props, kCGImagePropertyOrientation);
+                if !orient_ref.is_null() {
+                    let mut orient: i32 = 1;
+                    if CFNumberGetValue(
+                        orient_ref,
+                        K_CF_NUMBER_SINT32_TYPE,
+                        &mut orient as *mut i32 as *mut c_void,
+                    ) != 0
+                        && orient != 1
+                    {
+                        safe_to_passthrough = false;
+                    }
+                }
+                let model_ref = CFDictionaryGetValue(props, kCGImagePropertyColorModel);
+                if !model_ref.is_null() {
+                    let is_rgb = CFEqual(model_ref, kCGImagePropertyColorModelRGB) != 0;
+                    let is_gray = CFEqual(model_ref, kCGImagePropertyColorModelGray) != 0;
+                    if !is_rgb && !is_gray {
+                        safe_to_passthrough = false;
+                    }
+                }
+                CFRelease(props);
+            }
+            if !safe_to_passthrough {
+                CFRelease(cf_data);
+                return None;
+            }
+            let prov = CGDataProviderCreateWithCFData(cf_data);
+            CFRelease(cf_data);
+            if prov.is_null() {
+                return None;
+            }
+            let img = CGImageCreateWithJPEGDataProvider(prov, std::ptr::null(), true, 0);
+            CGDataProviderRelease(prov);
+            if img.is_null() {
+                return None;
+            }
+            let w = CGImageGetWidth(img);
+            let h = CGImageGetHeight(img);
+            if w == 0 || h == 0 {
+                CGImageRelease(img);
+                return None;
+            }
+            Some((img, w, h))
+        }
     }
 
     /// Pre-multiply RGBA buffer for CoreGraphics `kCGImageAlphaPremultipliedLast`.
@@ -435,6 +719,7 @@ mod mac_pdf {
         macros: &'a MacroRegistry,
         source_path: Option<&'a Path>,
         vault_root: Option<&'a Path>,
+        math_fonts: MathFontCache,
     }
 
     impl<'a> PdfWriter<'a> {
@@ -817,48 +1102,8 @@ mod mac_pdf {
             }
         }
 
-        fn draw_rgba_image(
-            &self,
-            x: f64,
-            y_top: f64,
-            w_pt: f64,
-            h_pt: f64,
-            w_px: u32,
-            h_px: u32,
-            rgba_unmul: &[u8],
-        ) {
-            let premul = premultiply_rgba(rgba_unmul);
+        fn draw_cg_image(&self, x: f64, y_top: f64, w_pt: f64, h_pt: f64, img: CGImageRef) {
             unsafe {
-                let data = CFDataCreate(
-                    std::ptr::null(),
-                    premul.as_ptr(),
-                    premul.len() as isize,
-                );
-                if data.is_null() {
-                    return;
-                }
-                let prov = CGDataProviderCreateWithCFData(data);
-                CFRelease(data);
-                if prov.is_null() {
-                    return;
-                }
-                let img = CGImageCreate(
-                    w_px as usize,
-                    h_px as usize,
-                    8,
-                    32,
-                    w_px as usize * 4,
-                    self.cs,
-                    K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
-                    prov,
-                    std::ptr::null(),
-                    true,
-                    0,
-                );
-                CGDataProviderRelease(prov);
-                if img.is_null() {
-                    return;
-                }
                 CGContextDrawImage(
                     self.ctx,
                     CGRect {
@@ -873,7 +1118,417 @@ mod mac_pdf {
                     },
                     img,
                 );
+            }
+        }
+
+        fn draw_rgba_image(
+            &self,
+            x: f64,
+            y_top: f64,
+            w_pt: f64,
+            h_pt: f64,
+            w_px: u32,
+            h_px: u32,
+            rgba_unmul: &[u8],
+        ) {
+            let opaque = rgba_unmul.chunks_exact(4).all(|px| px[3] == 255);
+            let (pixel_buf, bpp, bytes_per_row, bitmap_info) = if opaque {
+                // Opaque images omit alpha so CGPDFContext does not emit a redundant /SMask stream.
+                let mut rgb = Vec::with_capacity((w_px as usize) * (h_px as usize) * 3);
+                for px in rgba_unmul.chunks_exact(4) {
+                    rgb.extend_from_slice(&[px[0], px[1], px[2]]);
+                }
+                (rgb, 24usize, w_px as usize * 3, K_CG_IMAGE_ALPHA_NONE)
+            } else {
+                (
+                    premultiply_rgba(rgba_unmul),
+                    32usize,
+                    w_px as usize * 4,
+                    K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+                )
+            };
+            unsafe {
+                let data = CFDataCreate(
+                    std::ptr::null(),
+                    pixel_buf.as_ptr(),
+                    pixel_buf.len() as isize,
+                );
+                if data.is_null() {
+                    return;
+                }
+                let prov = CGDataProviderCreateWithCFData(data);
+                CFRelease(data);
+                if prov.is_null() {
+                    return;
+                }
+                let img = CGImageCreate(
+                    w_px as usize,
+                    h_px as usize,
+                    8,
+                    bpp,
+                    bytes_per_row,
+                    self.cs,
+                    bitmap_info,
+                    prov,
+                    std::ptr::null(),
+                    true,
+                    0,
+                );
+                CGDataProviderRelease(prov);
+                if img.is_null() {
+                    return;
+                }
+                self.draw_cg_image(x, y_top, w_pt, h_pt, img);
                 CGImageRelease(img);
+            }
+        }
+
+        fn draw_math_vector(&mut self, x: f64, y_top: f64, m: &MathVector) {
+            let em_pt = m.em_pt;
+            let ox = x + m.pad_pt;
+            let oy = y_top + m.pad_pt;
+            let prefer_serif = matches!(self.font_style, PdfFontStyle::Serif);
+            let identity = CGAffineTransform {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                tx: 0.0,
+                ty: 0.0,
+            };
+
+            unsafe {
+                CGContextSaveGState(self.ctx);
+                CGContextSetTextMatrix(self.ctx, identity);
+
+                for item in &m.dlist.items {
+                    match item {
+                        DisplayItem::GlyphPath {
+                            x: gx,
+                            y: gy,
+                            scale,
+                            font,
+                            char_code,
+                            color,
+                        } => {
+                            let Some(ch) = char::from_u32(*char_code) else {
+                                continue;
+                            };
+                            let glyph_em = em_pt * *scale;
+                            let font_id = FontId::parse(font).unwrap_or(FontId::MainRegular);
+                            let px = ox + *gx * em_pt;
+                            let py_cg = self.cg_y(oy + *gy * em_pt);
+
+                            let mut drawn = false;
+                            if let Some(ct_font) = self.math_fonts.ct_font(font_id, glyph_em) {
+                                let mapped = katex_ttf_glyph_char(font_id, *char_code);
+                                let mut utf16 = [0u16; 2];
+                                let n = mapped.encode_utf16(&mut utf16).len();
+                                let mut glyphs = [0u16; 2];
+                                if CTFontGetGlyphsForCharacters(
+                                    ct_font,
+                                    utf16.as_ptr(),
+                                    glyphs.as_mut_ptr(),
+                                    n as isize,
+                                ) && glyphs[0] != 0
+                                {
+                                    CGContextSetRGBFillColor(
+                                        self.ctx,
+                                        color.r as f64,
+                                        color.g as f64,
+                                        color.b as f64,
+                                        color.a as f64,
+                                    );
+                                    let pos = CGPoint { x: px, y: py_cg };
+                                    CTFontDrawGlyphs(ct_font, &glyphs[0], &pos, 1, self.ctx);
+                                    drawn = true;
+                                }
+                            }
+                            if !drawn && font_id != FontId::MainRegular {
+                                if let Some(main_ct) =
+                                    self.math_fonts.ct_font(FontId::MainRegular, glyph_em)
+                                {
+                                    let mut utf16 = [0u16; 2];
+                                    let n = ch.encode_utf16(&mut utf16).len();
+                                    let mut glyphs = [0u16; 2];
+                                    if CTFontGetGlyphsForCharacters(
+                                        main_ct,
+                                        utf16.as_ptr(),
+                                        glyphs.as_mut_ptr(),
+                                        n as isize,
+                                    ) && glyphs[0] != 0
+                                    {
+                                        CGContextSetRGBFillColor(
+                                            self.ctx,
+                                            color.r as f64,
+                                            color.g as f64,
+                                            color.b as f64,
+                                            color.a as f64,
+                                        );
+                                        let pos = CGPoint { x: px, y: py_cg };
+                                        CTFontDrawGlyphs(main_ct, &glyphs[0], &pos, 1, self.ctx);
+                                        drawn = true;
+                                    }
+                                }
+                            }
+                            if !drawn {
+                                // System CoreText fallback for CJK / rare Unicode / emoji in `\text{...}`.
+                                let base =
+                                    self.math_fonts.fallback_base_font(glyph_em, prefer_serif);
+                                if !base.is_null() {
+                                    let mut utf16 = [0u16; 2];
+                                    let n = ch.encode_utf16(&mut utf16).len();
+                                    let mut s = String::with_capacity(4);
+                                    s.push(ch);
+                                    let cf_s = cf_str(&s);
+                                    let fb = CTFontCreateForString(
+                                        base,
+                                        cf_s,
+                                        CFRange {
+                                            location: 0,
+                                            length: n as isize,
+                                        },
+                                    );
+                                    CFRelease(cf_s);
+                                    if !fb.is_null() {
+                                        let mut glyphs = [0u16; 2];
+                                        if CTFontGetGlyphsForCharacters(
+                                            fb,
+                                            utf16.as_ptr(),
+                                            glyphs.as_mut_ptr(),
+                                            n as isize,
+                                        ) && glyphs[0] != 0
+                                        {
+                                            CGContextSetRGBFillColor(
+                                                self.ctx,
+                                                color.r as f64,
+                                                color.g as f64,
+                                                color.b as f64,
+                                                color.a as f64,
+                                            );
+                                            let pos = CGPoint { x: px, y: py_cg };
+                                            CTFontDrawGlyphs(fb, &glyphs[0], &pos, 1, self.ctx);
+                                        }
+                                        CFRelease(fb);
+                                    }
+                                }
+                            }
+                        }
+                        DisplayItem::Line {
+                            x: lx,
+                            y: ly,
+                            width,
+                            thickness,
+                            color,
+                            dashed,
+                        } => {
+                            let w_pt = *width * em_pt;
+                            let t_pt = (*thickness * em_pt).max(0.32);
+                            let x0 = ox + *lx * em_pt;
+                            let y_center = oy + *ly * em_pt;
+                            if *dashed {
+                                let dash = 4.0 * t_pt;
+                                let pat = [dash, dash];
+                                CGContextSaveGState(self.ctx);
+                                CGContextSetRGBStrokeColor(
+                                    self.ctx,
+                                    color.r as f64,
+                                    color.g as f64,
+                                    color.b as f64,
+                                    color.a as f64,
+                                );
+                                CGContextSetLineWidth(self.ctx, t_pt);
+                                CGContextSetLineCap(self.ctx, K_CG_LINE_CAP_BUTT);
+                                CGContextSetLineDash(self.ctx, 0.0, pat.as_ptr(), pat.len());
+                                CGContextBeginPath(self.ctx);
+                                CGContextMoveToPoint(self.ctx, x0, self.cg_y(y_center));
+                                CGContextAddLineToPoint(self.ctx, x0 + w_pt, self.cg_y(y_center));
+                                CGContextStrokePath(self.ctx);
+                                CGContextRestoreGState(self.ctx);
+                            } else {
+                                CGContextSetRGBFillColor(
+                                    self.ctx,
+                                    color.r as f64,
+                                    color.g as f64,
+                                    color.b as f64,
+                                    color.a as f64,
+                                );
+                                CGContextFillRect(
+                                    self.ctx,
+                                    CGRect {
+                                        origin: CGPoint {
+                                            x: x0,
+                                            y: self.cg_y(y_center + t_pt * 0.5),
+                                        },
+                                        size: CGSize {
+                                            width: w_pt,
+                                            height: t_pt,
+                                        },
+                                    },
+                                );
+                            }
+                        }
+                        DisplayItem::Rect {
+                            x: rx,
+                            y: ry,
+                            width,
+                            height,
+                            color,
+                        } => {
+                            CGContextSetRGBFillColor(
+                                self.ctx,
+                                color.r as f64,
+                                color.g as f64,
+                                color.b as f64,
+                                color.a as f64,
+                            );
+                            let rw = *width * em_pt;
+                            let rh = *height * em_pt;
+                            CGContextFillRect(
+                                self.ctx,
+                                CGRect {
+                                    origin: CGPoint {
+                                        x: ox + *rx * em_pt,
+                                        y: self.cg_y(oy + *ry * em_pt + rh),
+                                    },
+                                    size: CGSize {
+                                        width: rw,
+                                        height: rh,
+                                    },
+                                },
+                            );
+                        }
+                        DisplayItem::Path {
+                            x: px,
+                            y: py,
+                            commands,
+                            fill,
+                            color,
+                        } => {
+                            let base_x = ox + *px * em_pt;
+                            let base_y = oy + *py * em_pt;
+                            let stroke_w = (0.055 * em_pt).max(0.45);
+                            if *fill {
+                                // Match ratex-render: fill each MoveTo-delimited subpath separately
+                                // with even-odd rule so opposite-winding arrow shafts never cancel.
+                                CGContextSetRGBFillColor(
+                                    self.ctx,
+                                    color.r as f64,
+                                    color.g as f64,
+                                    color.b as f64,
+                                    color.a as f64,
+                                );
+                                let mut start = 0usize;
+                                for i in 1..commands.len() {
+                                    if matches!(commands[i], PathCommand::MoveTo { .. }) {
+                                        self.emit_math_path_segment(
+                                            base_x,
+                                            base_y,
+                                            em_pt,
+                                            &commands[start..i],
+                                            true,
+                                        );
+                                        start = i;
+                                    }
+                                }
+                                self.emit_math_path_segment(
+                                    base_x,
+                                    base_y,
+                                    em_pt,
+                                    &commands[start..],
+                                    true,
+                                );
+                            } else {
+                                CGContextSetRGBStrokeColor(
+                                    self.ctx,
+                                    color.r as f64,
+                                    color.g as f64,
+                                    color.b as f64,
+                                    color.a as f64,
+                                );
+                                CGContextSetLineWidth(self.ctx, stroke_w);
+                                self.emit_math_path_segment(
+                                    base_x,
+                                    base_y,
+                                    em_pt,
+                                    commands,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                CGContextRestoreGState(self.ctx);
+            }
+        }
+
+        unsafe fn emit_math_path_segment(
+            &self,
+            base_x: f64,
+            base_y: f64,
+            em_pt: f64,
+            commands: &[PathCommand],
+            fill: bool,
+        ) {
+            if commands.is_empty() {
+                return;
+            }
+            unsafe {
+                CGContextBeginPath(self.ctx);
+                for cmd in commands {
+                    match *cmd {
+                        PathCommand::MoveTo { x, y } => {
+                            CGContextMoveToPoint(
+                                self.ctx,
+                                base_x + x * em_pt,
+                                self.cg_y(base_y + y * em_pt),
+                            );
+                        }
+                        PathCommand::LineTo { x, y } => {
+                            CGContextAddLineToPoint(
+                                self.ctx,
+                                base_x + x * em_pt,
+                                self.cg_y(base_y + y * em_pt),
+                            );
+                        }
+                        PathCommand::QuadTo { x1, y1, x, y } => {
+                            CGContextAddQuadCurveToPoint(
+                                self.ctx,
+                                base_x + x1 * em_pt,
+                                self.cg_y(base_y + y1 * em_pt),
+                                base_x + x * em_pt,
+                                self.cg_y(base_y + y * em_pt),
+                            );
+                        }
+                        PathCommand::CubicTo {
+                            x1,
+                            y1,
+                            x2,
+                            y2,
+                            x,
+                            y,
+                        } => {
+                            CGContextAddCurveToPoint(
+                                self.ctx,
+                                base_x + x1 * em_pt,
+                                self.cg_y(base_y + y1 * em_pt),
+                                base_x + x2 * em_pt,
+                                self.cg_y(base_y + y2 * em_pt),
+                                base_x + x * em_pt,
+                                self.cg_y(base_y + y * em_pt),
+                            );
+                        }
+                        PathCommand::Close => {
+                            CGContextClosePath(self.ctx);
+                        }
+                    }
+                }
+                if fill {
+                    CGContextEOFillPath(self.ctx);
+                } else {
+                    CGContextStrokePath(self.ctx);
+                }
             }
         }
 
@@ -1080,7 +1735,7 @@ mod mac_pdf {
                     }
                     InlineSpanKind::Math { inner_start, inner_end } => {
                         let tex = text[inner_start..inner_end].trim();
-                        if let Ok(r) = render_math_raster(tex, self.macros, size * 1.02, false, base_color) {
+                        if let Ok(r) = render_math_vector(tex, self.macros, size * 1.02, false, base_color) {
                             items.push(InlineItem::Math(r));
                         } else {
                             push_text(&mut items, &format!("${tex}$"), false, false, true, false, self.palette.danger, None);
@@ -1215,7 +1870,7 @@ mod mac_pdf {
                         }
                         InlineItem::Math(m) => {
                             let img_top = baseline_y + m.depth_pt - m.h_pt;
-                            self.draw_rgba_image(cx, img_top, m.w_pt, m.h_pt, m.w_px, m.h_px, &m.rgba);
+                            self.draw_math_vector(cx, img_top, m);
                             cx += m.w_pt;
                         }
                     }
@@ -1371,19 +2026,20 @@ mod mac_pdf {
             if tex.trim().is_empty() {
                 return;
             }
-            match render_math_raster(tex, self.macros, self.base_fs * 1.15, true, self.palette.text_primary) {
+            match render_math_vector(tex, self.macros, self.base_fs * 1.15, true, self.palette.text_primary) {
                 Ok(mut m) => {
                     let scale = if m.w_pt > width - 16.0 && m.w_pt > 1.0 {
                         (width - 16.0) / m.w_pt
                     } else {
                         1.0
                     };
-                    m.w_pt *= scale;
-                    m.h_pt *= scale;
+                    if scale != 1.0 {
+                        m.scale_by(scale);
+                    }
                     let total_h = m.h_pt + 14.0;
                     self.ensure_space(total_h);
                     let dx = x + (width - m.w_pt) * 0.5;
-                    self.draw_rgba_image(dx, self.y + 6.0, m.w_pt, m.h_pt, m.w_px, m.h_px, &m.rgba);
+                    self.draw_math_vector(dx, self.y + 6.0, &m);
                     self.y += total_h;
                 }
                 Err(e) => {
@@ -1765,10 +2421,11 @@ mod mac_pdf {
                         total_body_h += h + 1.5;
                     }
                     CalloutBodyItem::MathBlock(tex) => {
-                        if let Ok(mut m) = render_math_raster(tex, self.macros, self.base_fs * 1.08, true, self.palette.text_primary) {
+                        if let Ok(mut m) = render_math_vector(tex, self.macros, self.base_fs * 1.08, true, self.palette.text_primary) {
                             let s = if m.w_pt > inner_w - 8.0 && m.w_pt > 1.0 { (inner_w - 8.0) / m.w_pt } else { 1.0 };
-                            m.w_pt *= s;
-                            m.h_pt *= s;
+                            if s != 1.0 {
+                                m.scale_by(s);
+                            }
                             let h = m.h_pt + 10.0;
                             pre_wrapped.push((CalloutRenderItem::Math(m), h));
                             total_body_h += h;
@@ -1843,7 +2500,7 @@ mod mac_pdf {
                     }
                     CalloutRenderItem::Math(m) => {
                         let dx = inner_x + (inner_w - m.w_pt) * 0.5;
-                        self.draw_rgba_image(dx, self.y + 5.0, m.w_pt, m.h_pt, m.w_px, m.h_px, &m.rgba);
+                        self.draw_math_vector(dx, self.y + 5.0, &m);
                         self.y += h;
                     }
                     CalloutRenderItem::Code { lang, code } => {
@@ -1886,41 +2543,53 @@ mod mac_pdf {
                 .unwrap_or(content_w);
 
             if is_image_path(&resolved) {
-                if let Ok((w_px, h_px, rgba)) = decode_image_rgba(&resolved, 2400) {
+                let caption = if !alt.is_empty() {
+                    alt.to_string()
+                } else {
+                    resolved.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string()
+                };
+                let max_h = (self.page_h - self.margin_top - self.margin_bot) * 0.78;
+                let draw_with_dims = |pw: &mut PdfWriter, w_px: usize, h_px: usize, draw_fn: &dyn Fn(&PdfWriter, f64, f64, f64, f64)| {
                     let aspect = (h_px as f64) / (w_px.max(1) as f64);
                     let mut draw_w = (w_px as f64 * 0.75).min(max_draw_w);
                     let mut draw_h = draw_w * aspect;
-                    let max_h = (self.page_h - self.margin_top - self.margin_bot) * 0.78;
                     if draw_h > max_h {
                         let s = max_h / draw_h;
                         draw_h *= s;
                         draw_w *= s;
                     }
-                    let caption = if !alt.is_empty() {
-                        alt.to_string()
-                    } else {
-                        resolved.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string()
-                    };
                     let total_h = draw_h + if caption.is_empty() { 10.0 } else { 24.0 };
-                    self.ensure_space(total_h);
-                    let x = self.margin_x + (content_w - draw_w) * 0.5;
-                    self.draw_rgba_image(x, self.y + 3.0, draw_w, draw_h, w_px, h_px, &rgba);
-                    self.stroke_rect(x, self.y + 3.0, draw_w, draw_h, self.palette.border, 0.5, false);
-                    self.y += draw_h + 6.0;
+                    pw.ensure_space(total_h);
+                    let x = pw.margin_x + (content_w - draw_w) * 0.5;
+                    draw_fn(pw, x, pw.y + 3.0, draw_w, draw_h);
+                    pw.stroke_rect(x, pw.y + 3.0, draw_w, draw_h, pw.palette.border, 0.5, false);
+                    pw.y += draw_h + 6.0;
                     if !caption.is_empty() {
-                        let tw = self.measure_text(&caption, 8.5, false, true, false);
-                        self.draw_text_run(
-                            self.margin_x + (content_w - tw) * 0.5,
-                            self.y + 8.0,
+                        let tw = pw.measure_text(&caption, 8.5, false, true, false);
+                        pw.draw_text_run(
+                            pw.margin_x + (content_w - tw) * 0.5,
+                            pw.y + 8.0,
                             &caption,
                             8.5,
-                            self.palette.text_muted,
+                            pw.palette.text_muted,
                             false,
                             true,
                             false,
                         );
-                        self.y += 14.0;
+                        pw.y += 14.0;
                     }
+                };
+                if let Some((cg_img, w_px, h_px)) = try_load_jpeg_passthrough(&resolved) {
+                    draw_with_dims(self, w_px, h_px, &|pw, x, y_top, dw, dh| {
+                        pw.draw_cg_image(x, y_top, dw, dh, cg_img);
+                    });
+                    unsafe {
+                        CGImageRelease(cg_img);
+                    }
+                } else if let Ok((w_px, h_px, rgba)) = decode_image_rgba(&resolved, 2400) {
+                    draw_with_dims(self, w_px as usize, h_px as usize, &|pw, x, y_top, dw, dh| {
+                        pw.draw_rgba_image(x, y_top, dw, dh, w_px, h_px, &rgba);
+                    });
                 }
             } else if is_pdf_path(&resolved) {
                 let page_0 = page_opt.unwrap_or(1).saturating_sub(1);
@@ -1993,7 +2662,7 @@ mod mac_pdf {
             color: Color32,
             link: Option<String>,
         },
-        Math(MathRaster),
+        Math(MathVector),
     }
 
     impl InlineItem {
@@ -2044,7 +2713,7 @@ mod mac_pdf {
             marker: String,
             lines: Vec<WrappedLine>,
         },
-        Math(MathRaster),
+        Math(MathVector),
         Code {
             lang: String,
             code: String,
@@ -2108,12 +2777,14 @@ mod mac_pdf {
                 macros,
                 source_path,
                 vault_root,
+                math_fonts: MathFontCache::new(),
             };
 
             writer.emit_doc(doc);
             let pages = writer.page_num;
 
             CGPDFContextClose(ctx);
+            drop(writer);
             CGColorSpaceRelease(cs);
             CGContextRelease(ctx);
 
@@ -2250,5 +2921,109 @@ pub fn norm2(v: &[f64]) -> f64 {
             enc2.set_depth(png::BitDepth::Eight);
             enc2.write_header().unwrap().write_image_data(&rgba2).unwrap();
         }
+    }
+
+    #[test]
+    fn exports_vector_math_edge_cases_and_jpeg_passthrough() {
+        let out_dir = std::path::PathBuf::from("/tmp/agy-scratch/obsidian-rs-pdf-edge-test");
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        // Convert a tiny PNG to JPEG via sips (macOS built-in) to test DCTDecode pass-through.
+        let src_png = out_dir.join("src.png");
+        let jpg_path = out_dir.join("sample.jpg");
+        {
+            let file = std::fs::File::create(&src_png).unwrap();
+            let mut enc = png::Encoder::new(file, 160, 100);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            let mut data = Vec::with_capacity(160 * 100 * 4);
+            for y in 0..100 {
+                for x in 0..160 {
+                    data.extend_from_slice(&[
+                        ((x * 255) / 160) as u8,
+                        120,
+                        ((y * 255) / 100) as u8,
+                        255,
+                    ]);
+                }
+            }
+            w.write_image_data(&data).unwrap();
+        }
+        let sips_ok = std::process::Command::new("sips")
+            .args(["-s", "format", "jpeg"])
+            .arg(&src_png)
+            .args(["--out"])
+            .arg(&jpg_path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        let md = format!(
+            r#"# 矢量数学边界测试
+
+$$
+\sqrt{{\frac{{x^2 + 1}}{{y}}}} \quad \xrightarrow{{\text{{收敛}}}} \quad \mathbb{{R}}^n, \mathbf{{A}}, \mathcal{{L}}, \mathfrak{{g}}
+$$
+
+$$
+\begin{{pmatrix}} a & b \\ c & d \end{{pmatrix}} \quad \left\{{ \begin{{aligned}} f(x) &= \int_0^{{\infty}} e^{{-t^2}} \dd t \\ g(x) &= \begin{{cases}} 1 & x \ge 0 \\ 0 & x < 0 \end{{cases}} \end{{aligned}} \right.
+$$
+
+$$
+\left(\frac{{\frac{{1}}{{x}} + \frac{{1}}{{y}}}}{{z}}\right) + \textcolor{{blue}}{{\mathrm{{Tr}}(M)}} + \cancel{{x^2}}
+$$
+
+{}
+"#,
+            if sips_ok {
+                "![JPEG 直传测试|220](sample.jpg)"
+            } else {
+                ""
+            }
+        );
+
+        let doc = Document::new(&md);
+        let mut macros = MacroRegistry::new();
+        macros.load_tex_str(crate::macros::DEFAULT_MACROS_TEX);
+        let out_pdf = out_dir.join("edge_test.pdf");
+        let res = export_markdown_to_pdf(
+            &doc,
+            Some(&out_dir.join("edge.md")),
+            Some(&out_dir),
+            &macros,
+            &out_pdf,
+            &PdfExportOptions {
+                doc_title: "矢量数学边界测试".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("edge pdf export should succeed");
+        assert!(res.pages >= 1);
+
+        let pdf_bytes = std::fs::read(&out_pdf).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
+        if sips_ok {
+            // Confirm JPEG compressed stream passed through directly via DCTDecode (not re-encoded as raw RGBA).
+            let has_dct = pdf_bytes.windows(10).any(|w| w == b"/DCTDecode");
+            assert!(has_dct, "expected embedded JPEG to remain DCTDecode-compressed");
+        }
+        // Only the optional JPEG image XObject should exist; zero math raster images.
+        let image_count = pdf_bytes
+            .windows(b"/Subtype /Image".len())
+            .filter(|w| *w == b"/Subtype /Image")
+            .count();
+        assert!(
+            image_count <= usize::from(sips_ok),
+            "expected no math raster images, found {image_count} /Subtype /Image occurrences"
+        );
+
+        let (w, h, rgba, _, _) =
+            crate::pdf_viewer::render_pdf_page_rgba(&out_pdf, 0, 1200, false).unwrap();
+        let f = std::fs::File::create(out_dir.join("edge_page1.png")).unwrap();
+        let mut enc = png::Encoder::new(f, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&rgba).unwrap();
     }
 }

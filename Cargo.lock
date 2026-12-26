@@ -2197,6 +2197,8 @@ dependencies = [
  "memmap2",
  "notify",
  "png 0.17.16",
+ "ratex-font",
+ "ratex-katex-fonts",
  "ratex-layout",
  "ratex-parser",
  "ratex-render",

@@ -17,6 +17,8 @@ egui = "0.38.1"
 ratex-parser = { version = "0.1.16", default-features = false }
 ratex-layout = { version = "0.1.16", default-features = false }
 ratex-render = { version = "0.1.16", features = ["embed-fonts"] }
+ratex-font = "0.1.16"
+ratex-katex-fonts = "0.1.16"
 ratex-types = "0.1.16"
 ropey = "1.6"
 notify = "9.0.1"
