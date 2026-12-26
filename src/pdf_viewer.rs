@@ -12,6 +12,7 @@ use crate::config::PdfReadingState;
 use crate::theme::ThemePalette;
 
 const MAX_CACHED_TEXTURES: usize = 24;
+const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const PAGE_GAP: f32 = 16.0;
 const TOP_PAD: f32 = 20.0;
 const BOTTOM_PAD: f32 = 48.0;
@@ -66,6 +67,7 @@ struct RenderResult {
 
 struct CachedPageTex {
     texture: TextureHandle,
+    bytes: usize,
     last_used_frame: u64,
 }
 
@@ -98,6 +100,7 @@ pub struct PdfViewer {
     last_position_change: Instant,
     frame_counter: u64,
     cache: HashMap<PageTexKey, CachedPageTex>,
+    cached_bytes: usize,
     /// Most recent texture rendered for each page (any resolution) to avoid flash during zoom.
     fallback_by_page: HashMap<usize, TextureHandle>,
     in_flight: HashSet<PageTexKey>,
@@ -222,6 +225,7 @@ impl PdfViewer {
             last_position_change: Instant::now(),
             frame_counter: 0,
             cache: HashMap::new(),
+            cached_bytes: 0,
             fallback_by_page: HashMap::new(),
             in_flight: HashSet::new(),
             job_tx,
@@ -388,6 +392,7 @@ impl PdfViewer {
             if res.width_px == 0 || res.height_px == 0 {
                 continue;
             }
+            let bytes = res.rgba.len();
             let img = ColorImage::from_rgba_unmultiplied(
                 [res.width_px as usize, res.height_px as usize],
                 &res.rgba,
@@ -401,30 +406,44 @@ impl PdfViewer {
                 TextureOptions::LINEAR,
             );
             self.fallback_by_page.insert(res.key.page_idx, tex.clone());
-            self.cache.insert(
+            if let Some(prev) = self.cache.insert(
                 res.key,
                 CachedPageTex {
                     texture: tex,
+                    bytes,
                     last_used_frame: self.frame_counter,
                 },
-            );
-            if self.cache.len() > MAX_CACHED_TEXTURES {
+            ) {
+                self.cached_bytes = self.cached_bytes.saturating_sub(prev.bytes);
+            }
+            self.cached_bytes = self.cached_bytes.saturating_add(bytes);
+            if self.cache.len() > MAX_CACHED_TEXTURES || self.cached_bytes > MAX_CACHE_BYTES {
                 self.evict_lru();
             }
         }
     }
 
     fn evict_lru(&mut self) {
-        while self.cache.len() > MAX_CACHED_TEXTURES {
-            if let Some((oldest_key, _)) = self
+        while self.cache.len() > MAX_CACHED_TEXTURES
+            || (self.cached_bytes > MAX_CACHE_BYTES && self.cache.len() > 2)
+        {
+            let Some(oldest_key) = self
                 .cache
                 .iter()
                 .min_by_key(|(_, v)| v.last_used_frame)
-                .map(|(k, v)| (*k, v.last_used_frame))
-            {
-                self.cache.remove(&oldest_key);
-            } else {
+                .map(|(k, _)| *k)
+            else {
                 break;
+            };
+            if let Some(removed) = self.cache.remove(&oldest_key) {
+                self.cached_bytes = self.cached_bytes.saturating_sub(removed.bytes);
+                if self
+                    .fallback_by_page
+                    .get(&oldest_key.page_idx)
+                    .is_some_and(|fb| fb.id() == removed.texture.id())
+                {
+                    self.fallback_by_page.remove(&oldest_key.page_idx);
+                }
             }
         }
     }
@@ -2548,5 +2567,73 @@ mod tests {
         assert!(viewer.can_go_forward());
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn evicts_page_cache_by_byte_budget_and_prunes_fallback() {
+        let ctx = egui::Context::default();
+        let mut viewer = PdfViewer {
+            page_sizes: Vec::new(),
+            page_links: Vec::new(),
+            outlines: Vec::new(),
+            load_error: None,
+            scroll_y: 0.0,
+            scroll_x: 0.0,
+            zoom: 1.0,
+            fit_width: true,
+            dark_invert: false,
+            current_page: 0,
+            current_page_frac: 0.0,
+            effective_scale: 1.0,
+            last_viewport_w: 0.0,
+            pending_restore: None,
+            pending_jump_dest: None,
+            jump_back_stack: Vec::new(),
+            jump_forward_stack: Vec::new(),
+            jump_flash: None,
+            page_input_buf: "1".to_string(),
+            page_input_focused: false,
+            dragging_scrollbar: false,
+            dirty_position: false,
+            last_position_change: Instant::now(),
+            frame_counter: 0,
+            cache: HashMap::new(),
+            cached_bytes: 0,
+            fallback_by_page: HashMap::new(),
+            in_flight: HashSet::new(),
+            job_tx: None,
+            res_rx: None,
+        };
+        let chunk = 48 * 1024 * 1024;
+        for page in 0..4usize {
+            let tex = ctx.load_texture(
+                format!("dummy_pdf_{page}"),
+                ColorImage::filled([1, 1], Color32::WHITE),
+                TextureOptions::LINEAR,
+            );
+            let key = PageTexKey {
+                page_idx: page,
+                width_px: 1000,
+                dark_invert: false,
+            };
+            viewer.fallback_by_page.insert(page, tex.clone());
+            viewer.cache.insert(
+                key,
+                CachedPageTex {
+                    texture: tex,
+                    bytes: chunk,
+                    last_used_frame: page as u64,
+                },
+            );
+            viewer.cached_bytes += chunk;
+        }
+        viewer.evict_lru();
+        assert_eq!(viewer.cache.len(), 2);
+        assert_eq!(viewer.cached_bytes, 2 * chunk);
+        assert_eq!(viewer.fallback_by_page.len(), 2);
+        assert!(!viewer.fallback_by_page.contains_key(&0));
+        assert!(!viewer.fallback_by_page.contains_key(&1));
+        assert!(viewer.fallback_by_page.contains_key(&2));
+        assert!(viewer.fallback_by_page.contains_key(&3));
     }
 }

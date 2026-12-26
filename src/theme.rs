@@ -1,8 +1,55 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+use egui::epaint::text::FontDefinitions;
 use egui::{Color32, CornerRadius, FontData, FontFamily, Stroke, Style, Visuals};
+
+type SharedFontBlob = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
+static FONT_BLOB_CACHE: OnceLock<Mutex<HashMap<PathBuf, Weak<dyn AsRef<[u8]> + Send + Sync>>>> =
+    OnceLock::new();
+
+fn load_font_blob(path: &Path) -> Option<SharedFontBlob> {
+    let cache = FONT_BLOB_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(weak) = map.get(path) {
+            if let Some(arc) = weak.upgrade() {
+                return Some(arc);
+            }
+            map.remove(path);
+        }
+    }
+
+    let blob: SharedFontBlob = {
+        #[cfg(unix)]
+        {
+            let file = std::fs::File::open(path).ok()?;
+            // SAFETY: Local system/user font files are treated as immutable regular files,
+            // matching `fontique` inside eframe's `system_fonts` provider.
+            if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
+                Arc::new(mmap)
+            } else {
+                Arc::new(std::fs::read(path).ok()?)
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Arc::new(std::fs::read(path).ok()?)
+        }
+    };
+
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, w| w.strong_count() > 0);
+    if let Some(weak) = map.get(path) {
+        if let Some(existing) = weak.upgrade() {
+            return Some(existing);
+        }
+    }
+    map.insert(path.to_path_buf(), Arc::downgrade(&blob));
+    Some(blob)
+}
 
 #[derive(Clone, Debug)]
 pub struct FontFaceSpec {
@@ -324,181 +371,175 @@ pub fn discover_available_fonts() -> Vec<EditorFontPreset> {
     presets
 }
 
-fn insert_family_with_fallbacks(
-    ctx: &egui::Context,
-    key_prefix: &str,
-    family: FontFamily,
-    faces: &[FontFaceSpec],
-) {
-    let mut inserted_any = false;
-    for (idx, spec) in faces.iter().enumerate() {
-        if let Ok(bytes) = std::fs::read(&spec.path) {
-            let mut data = FontData::from_owned(bytes);
-            data.index = spec.index;
-            let key = format!("{key_prefix}_f{idx}");
-            ctx.add_font(FontInsert::new(
-                &key,
-                data,
-                vec![InsertFontFamily {
-                    family: family.clone(),
-                    priority: if idx == 0 {
-                        FontPriority::Highest
-                    } else {
-                        FontPriority::Lowest
-                    },
-                }],
-            ));
-            inserted_any = true;
+fn strip_custom_editor_fonts(defs: &mut FontDefinitions) {
+    defs.font_data
+        .retain(|k, _| !k.starts_with("ed_reg_") && !k.starts_with("ed_bold_"));
+    defs.families.retain(|fam, _| match fam {
+        FontFamily::Name(name) => {
+            !name.starts_with("editor_reg_") && !name.starts_with("editor_bold_")
         }
-    }
-
-    // Add Hiragino Sans GB fallback on macOS so rare CJK glyphs never become tofu boxes
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Hiragino Sans GB.ttc") {
-            let mut data = FontData::from_owned(bytes);
-            data.index = 0;
-            let key = format!("{key_prefix}_cjk_fb");
-            ctx.add_font(FontInsert::new(
-                &key,
-                data,
-                vec![InsertFontFamily {
-                    family: family.clone(),
-                    priority: FontPriority::Lowest,
-                }],
-            ));
-        }
-    }
-
-    // Always append egui's built-in proportional fallback fonts for symbols & emojis
-    let defaults = egui::FontDefinitions::default();
-    if let Some(prop_names) = defaults.families.get(&FontFamily::Proportional) {
-        for fname in prop_names {
-            if let Some(fdata) = defaults.font_data.get(fname) {
-                let owned: FontData = (**fdata).clone();
-                let key = format!("{key_prefix}_def_{fname}");
-                ctx.add_font(FontInsert::new(
-                    &key,
-                    owned,
-                    vec![InsertFontFamily {
-                        family: family.clone(),
-                        priority: if !inserted_any {
-                            FontPriority::Highest
-                        } else {
-                            FontPriority::Lowest
-                        },
-                    }],
-                ));
-            }
-        }
-    }
+        _ => true,
+    });
 }
 
-/// Lazily loads a custom `EditorFontPreset` into `egui::Context` once and marks it loaded.
+fn build_editor_family(
+    defs: &mut FontDefinitions,
+    key_prefix: &str,
+    faces: &[FontFaceSpec],
+    default_fallbacks: &[String],
+) -> Vec<String> {
+    let mut list = Vec::new();
+    for (idx, spec) in faces.iter().enumerate() {
+        if let Some(blob) = load_font_blob(&spec.path) {
+            let key = format!("{key_prefix}_f{idx}");
+            defs.font_data
+                .insert(key.clone(), Arc::new(FontData::from_blob(blob, spec.index)));
+            list.push(key);
+        }
+    }
+
+    // Reuse the already-registered Hiragino Sans GB regular face on macOS so rare CJK
+    // glyphs never become tofu boxes without duplicating the font mapping or FontData.
+    #[cfg(target_os = "macos")]
+    {
+        if defs.font_data.contains_key("sys_cjk_regular_fallback") {
+            list.push("sys_cjk_regular_fallback".to_string());
+        } else if let Some(blob) = load_font_blob(Path::new("/System/Library/Fonts/Hiragino Sans GB.ttc"))
+        {
+            let key = format!("{key_prefix}_cjk_fb");
+            defs.font_data
+                .insert(key.clone(), Arc::new(FontData::from_blob(blob, 0)));
+            list.push(key);
+        }
+    }
+
+    // Reuse egui's built-in proportional fallback fonts for symbols & emojis without cloning bytes.
+    for fname in default_fallbacks {
+        if defs.font_data.contains_key(fname) && !list.contains(fname) {
+            list.push(fname.clone());
+        }
+    }
+    list
+}
+
+fn default_proportional_fallbacks() -> Vec<String> {
+    FontDefinitions::default()
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Ensures only the requested `EditorFontPreset` is kept loaded in `egui::Context`,
+/// replacing and releasing any previously selected custom preset so unused `.ttc` mappings
+/// are unmapped immediately.
 pub fn ensure_editor_font_loaded(
     ctx: &egui::Context,
     preset: &EditorFontPreset,
     loaded: &mut HashSet<String>,
 ) {
-    if preset.id == "system" || loaded.contains(&preset.id) {
+    if preset.id == "system" {
+        if loaded.is_empty() {
+            return;
+        }
+        let mut defs = ctx.fonts(|f| f.definitions().clone());
+        strip_custom_editor_fonts(&mut defs);
+        ctx.set_fonts(defs);
+        loaded.clear();
         return;
     }
-    insert_family_with_fallbacks(
-        ctx,
+
+    if loaded.len() == 1 && loaded.contains(&preset.id) {
+        return;
+    }
+
+    let mut defs = ctx.fonts(|f| f.definitions().clone());
+    strip_custom_editor_fonts(&mut defs);
+
+    let default_fallbacks = default_proportional_fallbacks();
+    let reg_list = build_editor_family(
+        &mut defs,
         &format!("ed_reg_{}", preset.id),
-        preset.regular_family(),
         &preset.regular_faces,
+        &default_fallbacks,
     );
-    let bold_specs = if preset.bold_faces.is_empty() {
-        &preset.regular_faces
+    let bold_list = if preset.bold_faces.is_empty() {
+        reg_list.clone()
     } else {
-        &preset.bold_faces
+        build_editor_family(
+            &mut defs,
+            &format!("ed_bold_{}", preset.id),
+            &preset.bold_faces,
+            &default_fallbacks,
+        )
     };
-    insert_family_with_fallbacks(
-        ctx,
-        &format!("ed_bold_{}", preset.id),
-        preset.bold_family(),
-        bold_specs,
-    );
+
+    defs.families.insert(preset.regular_family(), reg_list);
+    defs.families.insert(preset.bold_family(), bold_list);
+    ctx.set_fonts(defs);
+
+    loaded.clear();
     loaded.insert(preset.id.clone());
 }
 
 /// Registers the default `"bold"` font family backed by true bold Latin + CJK system fonts
 /// (without replacing `eframe`'s `system_fonts` fallback chain).
 pub fn register_fonts(ctx: &egui::Context) {
+    let mut defs = ctx.fonts(|f| f.definitions().clone());
     let bold_family = bold_font_family();
-    let insert_face = |name: &str, path: &str, index: u32, priority: FontPriority| -> bool {
-        let Ok(bytes) = std::fs::read(path) else {
+    let mut bold_list = Vec::new();
+
+    let mut push_face = |name: &str, path: &str, index: u32| -> bool {
+        let Some(blob) = load_font_blob(Path::new(path)) else {
             return false;
         };
-        let mut data = FontData::from_owned(bytes);
-        data.index = index;
-        ctx.add_font(FontInsert::new(
-            name,
-            data,
-            vec![InsertFontFamily {
-                family: bold_family.clone(),
-                priority,
-            }],
-        ));
+        defs.font_data
+            .insert(name.to_string(), Arc::new(FontData::from_blob(blob, index)));
+        bold_list.push(name.to_string());
         true
     };
 
     #[cfg(target_os = "macos")]
     {
-        if !insert_face(
+        if !push_face(
             "sys_latin_bold",
             "/System/Library/Fonts/HelveticaNeue.ttc",
             1, // Helvetica Neue Bold
-            FontPriority::Highest,
         ) {
-            insert_face(
+            push_face(
                 "sys_latin_bold_fallback",
                 "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
                 0,
-                FontPriority::Highest,
             );
         }
 
-        if !insert_face(
+        if !push_face(
             "sys_cjk_bold",
             "/System/Library/Fonts/Hiragino Sans GB.ttc",
             2, // Hiragino Sans GB W6 (Bold)
-            FontPriority::Lowest,
         ) {
-            insert_face(
+            push_face(
                 "sys_cjk_bold_fallback",
                 "/System/Library/Fonts/STHeiti Medium.ttc",
                 1,
-                FontPriority::Lowest,
             );
         }
 
-        insert_face(
+        // Shares the single mmap'd Blob with `sys_cjk_bold`.
+        push_face(
             "sys_cjk_regular_fallback",
             "/System/Library/Fonts/Hiragino Sans GB.ttc",
             0,
-            FontPriority::Lowest,
         );
     }
 
-    let defaults = egui::FontDefinitions::default();
-    if let Some(prop_names) = defaults.families.get(&FontFamily::Proportional) {
-        for fname in prop_names {
-            if let Some(fdata) = defaults.font_data.get(fname) {
-                let owned: FontData = (**fdata).clone();
-                let key = format!("bold_fallback_{fname}");
-                ctx.add_font(FontInsert::new(
-                    &key,
-                    owned,
-                    vec![InsertFontFamily {
-                        family: bold_family.clone(),
-                        priority: FontPriority::Lowest,
-                    }],
-                ));
-            }
+    for fname in default_proportional_fallbacks() {
+        if defs.font_data.contains_key(&fname) && !bold_list.contains(&fname) {
+            bold_list.push(fname);
         }
     }
+    defs.families.insert(bold_family, bold_list);
+    ctx.set_fonts(defs);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1105,6 +1146,47 @@ mod tests {
         let mut loaded = HashSet::new();
         for p in presets.iter().take(4) {
             ensure_editor_font_loaded(&ctx, p, &mut loaded);
+            if p.id == "system" {
+                assert!(loaded.is_empty());
+            } else {
+                assert_eq!(loaded.len(), 1);
+                assert!(loaded.contains(&p.id));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            ctx.fonts(|f| {
+                let defs = f.definitions();
+                let cjk_bold = defs.font_data.get("sys_cjk_bold").expect("sys_cjk_bold");
+                let cjk_reg = defs
+                    .font_data
+                    .get("sys_cjk_regular_fallback")
+                    .expect("sys_cjk_regular_fallback");
+                assert!(
+                    Arc::ptr_eq(&cjk_bold.font, &cjk_reg.font),
+                    "Hiragino Sans GB faces must share one mapped Blob"
+                );
+                let custom_keys: Vec<_> = defs
+                    .font_data
+                    .keys()
+                    .filter(|k| k.starts_with("ed_reg_") || k.starts_with("ed_bold_"))
+                    .collect();
+                assert!(!custom_keys.is_empty());
+                let last_id = &presets[3].id;
+                assert!(custom_keys
+                    .iter()
+                    .all(|k| k.starts_with(&format!("ed_reg_{last_id}"))
+                        || k.starts_with(&format!("ed_bold_{last_id}"))));
+            });
+            ensure_editor_font_loaded(&ctx, &presets[0], &mut loaded);
+            assert!(loaded.is_empty());
+            ctx.fonts(|f| {
+                assert!(f
+                    .definitions()
+                    .font_data
+                    .keys()
+                    .all(|k| !k.starts_with("ed_reg_") && !k.starts_with("ed_bold_")));
+            });
         }
     }
 }

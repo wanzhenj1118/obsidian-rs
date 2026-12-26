@@ -23,7 +23,6 @@ struct IndexedNote {
     mtime: Option<SystemTime>,
     len: u64,
     content: String,
-    content_lower: String,
     links: Vec<ExtractedLink>,
 }
 
@@ -132,7 +131,6 @@ impl VaultIndex {
             .unwrap_or("未命名")
             .to_string();
         let title_lower = title.to_lowercase();
-        let content_lower = content.to_lowercase();
         let links = extract_links_from_text(&content);
         self.notes.insert(
             path.clone(),
@@ -144,7 +142,6 @@ impl VaultIndex {
                 mtime,
                 len,
                 content,
-                content_lower,
                 links,
             },
         );
@@ -222,7 +219,6 @@ impl VaultIndex {
             .unwrap_or("未命名")
             .to_string();
         let title_lower = title.to_lowercase();
-        let content_lower = content.to_lowercase();
         let links = extract_links_from_text(content);
         let meta = std::fs::metadata(path).ok();
         self.notes.insert(
@@ -235,7 +231,6 @@ impl VaultIndex {
                 mtime: meta.as_ref().and_then(|m| m.modified().ok()),
                 len: content.len() as u64,
                 content: content.to_string(),
-                content_lower,
                 links,
             },
         );
@@ -285,18 +280,12 @@ impl VaultIndex {
             }
 
             let live_links;
-            let live_lower;
-            let (content_str, content_lower_str, links_slice): (&str, &str, &[ExtractedLink]) =
+            let (content_str, links_slice): (&str, &[ExtractedLink]) =
                 if let Some(&buf) = overlay_map.get(note.path.as_path()) {
                     live_links = extract_links_from_text(buf);
-                    if scan_unlinked {
-                        live_lower = buf.to_lowercase();
-                        (buf, live_lower.as_str(), &live_links)
-                    } else {
-                        (buf, "", &live_links)
-                    }
+                    (buf, &live_links)
                 } else {
-                    (&note.content, &note.content_lower, &note.links)
+                    (&note.content, &note.links)
                 };
 
             let mut linked_lines = std::collections::HashSet::new();
@@ -351,7 +340,7 @@ impl VaultIndex {
             }
 
             // Unlinked mentions (only for meaningful titles >= 2 chars)
-            if scan_unlinked && unlinked.len() < 60 && content_lower_str.contains(target_stem_lower.as_str()) {
+            if scan_unlinked && unlinked.len() < 60 {
                 let mut byte_off = 0usize;
                 let needle_lower = target_stem_lower.as_str();
                 for (idx, line) in content_str.split('\n').enumerate() {
@@ -425,19 +414,10 @@ impl VaultIndex {
         let mut lower_buf = String::new();
         let mut byte_map: Vec<usize> = Vec::new();
         for note in self.notes.values() {
-            let content_cmp_owned;
-            let (content, content_cmp) = if let Some(&buf) = overlay_map.get(note.path.as_path()) {
-                if case_sensitive {
-                    (buf, buf)
-                } else {
-                    content_cmp_owned = buf.to_lowercase();
-                    (buf, content_cmp_owned.as_str())
-                }
-            } else if case_sensitive {
-                (note.content.as_str(), note.content.as_str())
-            } else {
-                (note.content.as_str(), note.content_lower.as_str())
-            };
+            let content = overlay_map
+                .get(note.path.as_path())
+                .copied()
+                .unwrap_or(note.content.as_str());
 
             let title_cmp = if case_sensitive {
                 note.title.as_str()
@@ -446,9 +426,19 @@ impl VaultIndex {
             };
 
             // Every whitespace-separated term must occur in title OR content
-            let all_present = terms
-                .iter()
-                .all(|t| title_cmp.contains(t.as_str()) || content_cmp.contains(t.as_str()));
+            let all_present = terms.iter().all(|t| {
+                title_cmp.contains(t.as_str())
+                    || if case_sensitive {
+                        content.contains(t.as_str())
+                    } else {
+                        contains_case_insensitive_with_buf(
+                            content,
+                            t.as_str(),
+                            &mut lower_buf,
+                            &mut byte_map,
+                        )
+                    }
+            });
             if !all_present {
                 continue;
             }
@@ -543,6 +533,20 @@ pub fn find_all_in_text(text: &str, query: &str, case_sensitive: bool) -> Vec<(u
     hits
 }
 
+fn contains_case_insensitive_with_buf(
+    content: &str,
+    needle_lower: &str,
+    lower: &mut String,
+    byte_map: &mut Vec<usize>,
+) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    content
+        .split('\n')
+        .any(|line| find_case_insensitive_with_buf(line, needle_lower, lower, byte_map).is_some())
+}
+
 fn find_case_insensitive_with_buf(
     haystack: &str,
     needle_lower: &str,
@@ -552,23 +556,20 @@ fn find_case_insensitive_with_buf(
     if needle_lower.is_empty() {
         return None;
     }
-    // Fast path for ASCII needles
-    if needle_lower.is_ascii() && haystack.is_ascii() {
+    // Fast path for ASCII haystacks
+    if haystack.is_ascii() {
+        if !needle_lower.is_ascii() {
+            return None;
+        }
         let hb = haystack.as_bytes();
         let nb = needle_lower.as_bytes();
         if nb.len() > hb.len() {
             return None;
         }
-        for i in 0..=(hb.len() - nb.len()) {
-            if hb[i..i + nb.len()]
-                .iter()
-                .zip(nb.iter())
-                .all(|(a, b)| a.to_ascii_lowercase() == *b)
-            {
-                return Some((i, i + nb.len()));
-            }
-        }
-        return None;
+        return hb
+            .windows(nb.len())
+            .position(|w| w.eq_ignore_ascii_case(nb))
+            .map(|i| (i, i + nb.len()));
     }
     // Unicode-safe byte offset mapping (reusing caller buffers)
     lower.clear();
@@ -922,6 +923,13 @@ mod tests {
 
         let hits = idx.search("压缩映射", false, &[], 50, 10);
         assert_eq!(hits.len(), 2);
+
+        let ci_hits = idx.search("banach", false, &[], 50, 10);
+        assert_eq!(ci_hits.len(), 1);
+        assert_eq!(ci_hits[0].title, "常微分方程");
+
+        let cs_hits = idx.search("banach", true, &[], 50, 10);
+        assert!(cs_hits.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

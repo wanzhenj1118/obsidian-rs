@@ -6,7 +6,9 @@ use std::time::{Duration, Instant, SystemTime};
 use egui::{ColorImage, Context, TextureHandle, TextureOptions, Vec2};
 
 const MAX_IMAGE_CACHE: usize = 64;
+const MAX_IMAGE_CACHE_BYTES: usize = 96 * 1024 * 1024;
 const MAX_PDF_EMBED_CACHE: usize = 24;
+const MAX_PDF_EMBED_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TRANSCLUSION_CACHE: usize = 64;
 const MAX_RESOLVE_CACHE: usize = 512;
 const EXTERNAL_MTIME_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -124,6 +126,7 @@ fn find_file_in_vault(dir: &Path, target: &str, depth: usize, max_depth: usize) 
 pub struct CachedImage {
     pub texture: TextureHandle,
     pub size_px: Vec2,
+    bytes: usize,
     mtime: Option<SystemTime>,
     last_mtime_check: Instant,
     last_used: u64,
@@ -204,6 +207,7 @@ enum PdfEmbedEntry {
     Ready {
         texture: TextureHandle,
         size_px: Vec2,
+        bytes: usize,
         total_pages: usize,
         last_used: u64,
     },
@@ -404,6 +408,7 @@ impl MediaRenderer {
             let now = Instant::now();
             match r.result {
                 Ok((w, h, rgba)) => {
+                    let bytes = rgba.len();
                     let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
                     let tex = ctx.load_texture(
                         format!("img:{}", r.path.display()),
@@ -415,6 +420,7 @@ impl MediaRenderer {
                         ImageEntry::Ready(CachedImage {
                             texture: tex,
                             size_px: Vec2::new(w as f32, h as f32),
+                            bytes,
                             mtime: r.mtime,
                             last_mtime_check: now,
                             last_used: self.frame,
@@ -448,6 +454,7 @@ impl MediaRenderer {
             }
             match r.result {
                 Ok((w, h, rgba, total_pages, _pt)) => {
+                    let bytes = rgba.len();
                     self.pdf_page_counts.insert(r.key.path.clone(), total_pages);
                     let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
                     let tex = ctx.load_texture(
@@ -460,6 +467,7 @@ impl MediaRenderer {
                         PdfEmbedEntry::Ready {
                             texture: tex,
                             size_px: Vec2::new(w as f32, h as f32),
+                            bytes,
                             total_pages,
                             last_used: self.frame,
                         },
@@ -480,40 +488,64 @@ impl MediaRenderer {
     }
 
     fn evict_if_needed(&mut self) {
-        if self.images.len() > MAX_IMAGE_CACHE {
-            let mut items: Vec<(PathBuf, u64)> = self
+        let mut img_bytes: usize = self
+            .images
+            .values()
+            .map(|v| match v {
+                ImageEntry::Ready(c) => c.bytes,
+                ImageEntry::Failed { .. } => 0,
+            })
+            .sum();
+        if self.images.len() > MAX_IMAGE_CACHE || img_bytes > MAX_IMAGE_CACHE_BYTES {
+            let mut items: Vec<(PathBuf, u64, usize)> = self
                 .images
                 .iter()
-                .map(|(k, v)| {
-                    let lu = match v {
-                        ImageEntry::Ready(c) => c.last_used,
-                        ImageEntry::Failed { last_used, .. } => *last_used,
-                    };
-                    (k.clone(), lu)
+                .map(|(k, v)| match v {
+                    ImageEntry::Ready(c) => (k.clone(), c.last_used, c.bytes),
+                    ImageEntry::Failed { last_used, .. } => (k.clone(), *last_used, 0),
                 })
                 .collect();
-            items.sort_by_key(|(_, lu)| *lu);
-            let remove_n = self.images.len() - MAX_IMAGE_CACHE;
-            for (k, _) in items.into_iter().take(remove_n) {
+            items.sort_by_key(|(_, lu, _)| *lu);
+            let mut remaining = self.images.len();
+            for (k, _, b) in items {
+                if remaining <= MAX_IMAGE_CACHE && (img_bytes <= MAX_IMAGE_CACHE_BYTES || remaining <= 1) {
+                    break;
+                }
                 self.images.remove(&k);
+                remaining -= 1;
+                img_bytes = img_bytes.saturating_sub(b);
             }
         }
-        if self.pdf_embeds.len() > MAX_PDF_EMBED_CACHE {
-            let mut items: Vec<(PdfEmbedKey, u64)> = self
+        let mut pdf_bytes: usize = self
+            .pdf_embeds
+            .values()
+            .map(|v| match v {
+                PdfEmbedEntry::Ready { bytes, .. } => *bytes,
+                PdfEmbedEntry::Failed { .. } => 0,
+            })
+            .sum();
+        if self.pdf_embeds.len() > MAX_PDF_EMBED_CACHE || pdf_bytes > MAX_PDF_EMBED_CACHE_BYTES {
+            let mut items: Vec<(PdfEmbedKey, u64, usize)> = self
                 .pdf_embeds
                 .iter()
-                .map(|(k, v)| {
-                    let lu = match v {
-                        PdfEmbedEntry::Ready { last_used, .. } => *last_used,
-                        PdfEmbedEntry::Failed { last_used, .. } => *last_used,
-                    };
-                    (k.clone(), lu)
+                .map(|(k, v)| match v {
+                    PdfEmbedEntry::Ready {
+                        last_used, bytes, ..
+                    } => (k.clone(), *last_used, *bytes),
+                    PdfEmbedEntry::Failed { last_used, .. } => (k.clone(), *last_used, 0),
                 })
                 .collect();
-            items.sort_by_key(|(_, lu)| *lu);
-            let remove_n = self.pdf_embeds.len() - MAX_PDF_EMBED_CACHE;
-            for (k, _) in items.into_iter().take(remove_n) {
+            items.sort_by_key(|(_, lu, _)| *lu);
+            let mut remaining = self.pdf_embeds.len();
+            for (k, _, b) in items {
+                if remaining <= MAX_PDF_EMBED_CACHE
+                    && (pdf_bytes <= MAX_PDF_EMBED_CACHE_BYTES || remaining <= 1)
+                {
+                    break;
+                }
                 self.pdf_embeds.remove(&k);
+                remaining -= 1;
+                pdf_bytes = pdf_bytes.saturating_sub(b);
             }
         }
         if self.transclusions.len() > MAX_TRANSCLUSION_CACHE {
@@ -697,6 +729,7 @@ impl MediaRenderer {
                     size_px,
                     total_pages,
                     last_used,
+                    ..
                 } => {
                     *last_used = self.frame;
                     PdfEmbedSnapshot {
@@ -819,18 +852,32 @@ fn imageio_decode_rgba(path: &Path, max_dim: u32) -> Result<(u32, u32, Vec<u8>),
     }
 
     type CFURLRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
     type CGImageSourceRef = *mut c_void;
     type CGImageRef = *mut c_void;
     type CGColorSpaceRef = *mut c_void;
     type CGContextRef = *mut c_void;
 
+    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+
     #[link(name = "ImageIO", kind = "framework")]
     unsafe extern "C" {
-        fn CGImageSourceCreateWithURL(url: CFURLRef, options: *const c_void) -> CGImageSourceRef;
+        static kCGImageSourceShouldCache: *const c_void;
+        static kCGImageSourceShouldCacheImmediately: *const c_void;
+        static kCGImageSourceCreateThumbnailFromImageAlways: *const c_void;
+        static kCGImageSourceThumbnailMaxPixelSize: *const c_void;
+        static kCGImageSourceCreateThumbnailWithTransform: *const c_void;
+
+        fn CGImageSourceCreateWithURL(url: CFURLRef, options: CFDictionaryRef) -> CGImageSourceRef;
+        fn CGImageSourceCreateThumbnailAtIndex(
+            isrc: CGImageSourceRef,
+            index: usize,
+            options: CFDictionaryRef,
+        ) -> CGImageRef;
         fn CGImageSourceCreateImageAtIndex(
             isrc: CGImageSourceRef,
             index: usize,
-            options: *const c_void,
+            options: CFDictionaryRef,
         ) -> CGImageRef;
     }
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -855,12 +902,30 @@ fn imageio_decode_rgba(path: &Path, max_dim: u32) -> Result<(u32, u32, Vec<u8>),
     }
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
+        static kCFBooleanTrue: *const c_void;
+        static kCFBooleanFalse: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+
         fn CFURLCreateFromFileSystemRepresentation(
             alloc: *const c_void,
             buf: *const u8,
             len: isize,
             is_dir: u8,
         ) -> CFURLRef;
+        fn CFNumberCreate(
+            alloc: *const c_void,
+            the_type: isize,
+            value_ptr: *const c_void,
+        ) -> *const c_void;
+        fn CFDictionaryCreate(
+            alloc: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CFDictionaryRef;
         fn CFRelease(cf: *const c_void);
     }
 
@@ -875,12 +940,80 @@ fn imageio_decode_rgba(path: &Path, max_dim: u32) -> Result<(u32, u32, Vec<u8>),
         if url.is_null() {
             return Err("无法构造图片 URL".to_string());
         }
-        let src = CGImageSourceCreateWithURL(url, std::ptr::null());
+
+        let src_keys = [kCGImageSourceShouldCache];
+        let src_vals = [kCFBooleanFalse];
+        let src_opts = CFDictionaryCreate(
+            std::ptr::null(),
+            src_keys.as_ptr(),
+            src_vals.as_ptr(),
+            src_keys.len() as isize,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        );
+        let src = CGImageSourceCreateWithURL(url, src_opts);
+        if !src_opts.is_null() {
+            CFRelease(src_opts);
+        }
         CFRelease(url);
         if src.is_null() {
             return Err("ImageIO 无法识别图片格式".to_string());
         }
-        let img = CGImageSourceCreateImageAtIndex(src, 0, std::ptr::null());
+
+        // Prefer subsampled thumbnail decoding so huge photos/PNGs never materialize
+        // a full-resolution RGBA bitmap before downscaling to `max_dim`.
+        let max_px_i32 = max_dim.min(i32::MAX as u32) as i32;
+        let max_px_num = CFNumberCreate(
+            std::ptr::null(),
+            K_CF_NUMBER_SINT32_TYPE,
+            (&max_px_i32 as *const i32).cast::<c_void>(),
+        );
+        let mut img: CGImageRef = std::ptr::null_mut();
+        if !max_px_num.is_null() {
+            let thumb_keys = [
+                kCGImageSourceCreateThumbnailFromImageAlways,
+                kCGImageSourceThumbnailMaxPixelSize,
+                kCGImageSourceCreateThumbnailWithTransform,
+                kCGImageSourceShouldCache,
+                kCGImageSourceShouldCacheImmediately,
+            ];
+            let thumb_vals = [
+                kCFBooleanTrue,
+                max_px_num,
+                kCFBooleanTrue,
+                kCFBooleanFalse,
+                kCFBooleanFalse,
+            ];
+            let thumb_opts = CFDictionaryCreate(
+                std::ptr::null(),
+                thumb_keys.as_ptr(),
+                thumb_vals.as_ptr(),
+                thumb_keys.len() as isize,
+                &raw const kCFTypeDictionaryKeyCallBacks,
+                &raw const kCFTypeDictionaryValueCallBacks,
+            );
+            if !thumb_opts.is_null() {
+                img = CGImageSourceCreateThumbnailAtIndex(src, 0, thumb_opts);
+                CFRelease(thumb_opts);
+            }
+            CFRelease(max_px_num);
+        }
+        if img.is_null() {
+            let img_keys = [kCGImageSourceShouldCache];
+            let img_vals = [kCFBooleanFalse];
+            let img_opts = CFDictionaryCreate(
+                std::ptr::null(),
+                img_keys.as_ptr(),
+                img_vals.as_ptr(),
+                img_keys.len() as isize,
+                &raw const kCFTypeDictionaryKeyCallBacks,
+                &raw const kCFTypeDictionaryValueCallBacks,
+            );
+            img = CGImageSourceCreateImageAtIndex(src, 0, img_opts);
+            if !img_opts.is_null() {
+                CFRelease(img_opts);
+            }
+        }
         CFRelease(src);
         if img.is_null() {
             return Err("无法解码图片内容".to_string());
@@ -1035,5 +1168,66 @@ mod tests {
         assert!(lines_new.iter().any(|l| l == "updated line"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downscales_large_images_and_preserves_small_images() {
+        let dir = std::env::temp_dir().join(format!("obsidian_rs_img_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_png = |path: &Path, w: u32, h: u32| {
+            let file = std::fs::File::create(path).unwrap();
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            let data = vec![128u8; (w * h * 4) as usize];
+            writer.write_image_data(&data).unwrap();
+        };
+
+        let small = dir.join("small.png");
+        write_png(&small, 120, 80);
+        let (sw, sh, srgba) = decode_image_rgba(&small, 2000).unwrap();
+        assert_eq!((sw, sh), (120, 80));
+        assert_eq!(srgba.len(), 120 * 80 * 4);
+
+        let large = dir.join("large.png");
+        write_png(&large, 3000, 1500);
+        let (lw, lh, lrgba) = decode_image_rgba(&large, 1000).unwrap();
+        assert!(lw <= 1000 && lh <= 1000, "got {lw}x{lh}");
+        assert_eq!(lw, 1000);
+        assert_eq!(lh, 500);
+        assert_eq!(lrgba.len(), (lw * lh * 4) as usize);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evicts_image_cache_by_byte_budget() {
+        let ctx = egui::Context::default();
+        let mut media = MediaRenderer::new();
+        let img = ColorImage::filled([1, 1], egui::Color32::WHITE);
+        let tex = ctx.load_texture("dummy_img", img, TextureOptions::LINEAR);
+        let now = Instant::now();
+        // Insert 3 entries totaling 120 MB (> 96 MB budget, << 64 count limit).
+        for i in 0..3u64 {
+            media.images.insert(
+                PathBuf::from(format!("/tmp/img_{i}.png")),
+                ImageEntry::Ready(CachedImage {
+                    texture: tex.clone(),
+                    size_px: Vec2::new(1.0, 1.0),
+                    bytes: 40 * 1024 * 1024,
+                    mtime: None,
+                    last_mtime_check: now,
+                    last_used: i,
+                }),
+            );
+        }
+        media.evict_if_needed();
+        assert_eq!(media.images.len(), 2);
+        assert!(!media.images.contains_key(Path::new("/tmp/img_0.png")));
+        assert!(media.images.contains_key(Path::new("/tmp/img_1.png")));
+        assert!(media.images.contains_key(Path::new("/tmp/img_2.png")));
     }
 }
