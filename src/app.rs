@@ -22,7 +22,9 @@ use crate::sample_vault::ensure_demo_vault;
 use crate::theme::{
     discover_available_fonts, ensure_editor_font_loaded, EditorFontPreset, ThemeId, ThemePalette,
 };
-use crate::vault_index::{find_all_in_text, FileSearchResult, VaultIndex};
+use crate::vault_index::{
+    find_all_in_text, BacklinkHit, FileSearchResult, UnlinkedMention, VaultIndex,
+};
 use crate::watcher::{VaultWatcher, WatchEvent};
 
 enum TabContent {
@@ -34,6 +36,32 @@ enum TabContent {
     Pdf {
         viewer: PdfViewer,
     },
+}
+
+struct OutlineHeading {
+    level: u8,
+    title: String,
+    byte_start: usize,
+}
+
+struct DocStatsCache {
+    path: PathBuf,
+    content_hash: u64,
+    headings: Vec<OutlineHeading>,
+    math_blocks: usize,
+    inline_maths: usize,
+    paragraphs: usize,
+    total_chars: usize,
+    read_mins: usize,
+}
+
+struct BacklinksCache {
+    target_path: PathBuf,
+    vault_index_version: u64,
+    include_overlays: bool,
+    overlay_sig: Vec<(PathBuf, u64)>,
+    linked: Vec<BacklinkHit>,
+    unlinked: Vec<UnlinkedMention>,
 }
 
 struct EditorTab {
@@ -461,6 +489,8 @@ struct VaultWindow {
     math_renderer: MathRenderer,
     media_renderer: MediaRenderer,
     vault_index: VaultIndex,
+    outline_cache: Option<DocStatsCache>,
+    backlinks_cache: Option<BacklinksCache>,
     vault_macros: MacroRegistry,
     vault_macros_raw: String,
     show_macros_modal: bool,
@@ -542,6 +572,8 @@ impl VaultWindow {
             math_renderer: MathRenderer::new(),
             media_renderer: MediaRenderer::new(),
             vault_index: VaultIndex::new(),
+            outline_cache: None,
+            backlinks_cache: None,
             vault_macros: MacroRegistry::new(),
             vault_macros_raw: String::new(),
             show_macros_modal: false,
@@ -774,6 +806,9 @@ impl VaultWindow {
         }
         self.file_tree.set_root(canonical.clone());
         self.vault_index.set_root(canonical.clone());
+        self.media_renderer.set_vault_root(Some(canonical.clone()));
+        self.outline_cache = None;
+        self.backlinks_cache = None;
         self.fulltext_dirty = true;
         self.egui_ctx.send_viewport_cmd_to(
             self.viewport_id,
@@ -1121,6 +1156,7 @@ impl VaultWindow {
                 let path = tab.path.clone();
                 let title = tab.title.clone();
                 self.vault_index.update_live_content(&path, &text);
+                self.media_renderer.invalidate_paths(std::slice::from_ref(&path));
                 self.fulltext_dirty = true;
                 self.recent_self_writes.insert(path, Instant::now());
                 self.set_toast(format!("已保存 {title}"));
@@ -1235,6 +1271,7 @@ impl VaultWindow {
 
         let mut tree_dirty = false;
         let mut reloaded_any = false;
+        let mut changed_paths: Vec<PathBuf> = Vec::new();
 
         for ev in events {
             match ev {
@@ -1265,6 +1302,10 @@ impl VaultWindow {
                             || self.recent_self_writes.contains_key(&p)
                         {
                             continue;
+                        }
+                        changed_paths.push(p.clone());
+                        if canon != p {
+                            changed_paths.push(canon.clone());
                         }
                         if let Some(tab) = self
                             .tabs
@@ -1300,9 +1341,15 @@ impl VaultWindow {
             }
         }
 
+        if !changed_paths.is_empty() {
+            self.vault_index.invalidate_paths(&changed_paths);
+            self.media_renderer.invalidate_paths(&changed_paths);
+            self.fulltext_dirty = true;
+        }
         if tree_dirty {
             self.file_tree.refresh();
             self.vault_index.mark_dirty();
+            self.media_renderer.invalidate_resolved_paths();
             self.fulltext_dirty = true;
         }
         if reloaded_any {
@@ -1871,7 +1918,9 @@ impl VaultWindow {
                 } else {
                     self.config.outline_open = true;
                     self.right_panel_backlinks = true;
-                    self.vault_index.mark_dirty();
+                    if self.watcher.is_none() {
+                        self.vault_index.mark_dirty();
+                    }
                 }
                 self.save_config();
             }
@@ -2928,75 +2977,37 @@ impl VaultWindow {
             return;
         }
 
-        let TabContent::Markdown { doc, .. } = &tab.content else {
-            return;
+        let cursor_byte = match &tab.content {
+            TabContent::Markdown { doc, .. } => doc.cursor_byte,
+            _ => return,
         };
 
-        struct HeadingItem {
-            level: u8,
-            title: String,
-            byte_start: usize,
-        }
+        self.ensure_doc_stats_cache(self.active_tab_idx);
+        self.ensure_backlinks_cache();
 
-        let mut headings = Vec::new();
-        let mut math_blocks = 0usize;
-        let mut inline_maths = 0usize;
-        let mut paragraphs = 0usize;
+        let (headings_len, active_heading_idx, total_chars, total_formulas, paragraphs, read_mins) =
+            if let Some(cache) = self.outline_cache.as_ref() {
+                let active_idx = cache
+                    .headings
+                    .iter()
+                    .rposition(|h| h.byte_start <= cursor_byte);
+                (
+                    cache.headings.len(),
+                    active_idx,
+                    cache.total_chars,
+                    cache.math_blocks + cache.inline_maths,
+                    cache.paragraphs,
+                    cache.read_mins,
+                )
+            } else {
+                (0, None, 0, 0, 0, 1)
+            };
 
-        for b in &doc.blocks {
-            match &b.kind {
-                BlockKind::Heading { level, marker_len } => {
-                    let raw = doc.slice_string(b.byte_start, b.byte_end);
-                    let title = raw
-                        .get(*marker_len..)
-                        .unwrap_or(&raw)
-                        .trim()
-                        .to_string();
-                    if !title.is_empty() {
-                        headings.push(HeadingItem {
-                            level: *level,
-                            title,
-                            byte_start: b.byte_start,
-                        });
-                    }
-                }
-                BlockKind::MathBlock { .. } => math_blocks += 1,
-                BlockKind::Empty => {}
-                _ => paragraphs += 1,
-            }
-            for s in &b.inlines {
-                if matches!(s.kind, InlineSpanKind::Math { .. }) {
-                    inline_maths += 1;
-                }
-            }
-        }
-
-        let cursor_byte = doc.cursor_byte;
-        let active_heading_idx = headings
-            .iter()
-            .rposition(|h| h.byte_start <= cursor_byte);
-        let total_chars = doc.len_chars();
-        let total_formulas = math_blocks + inline_maths;
-        let read_mins = ((total_chars as f32) / 360.0).ceil().max(1.0) as usize;
-
-        // Header with tab switcher: 大纲 | 反链 (N)
-        let active_path_opt = self.tabs.get(self.active_tab_idx).map(|t| t.path.clone());
-        let open_bufs: Vec<(PathBuf, String)> = self
-            .tabs
-            .iter()
-            .filter_map(|t| match &t.content {
-                TabContent::Markdown { doc, .. } if doc.is_dirty() => {
-                    Some((t.path.clone(), doc.full_text()))
-                }
-                _ => None,
-            })
-            .collect();
-        let (linked_backlinks, unlinked_mentions) = if let Some(ref ap) = active_path_opt {
-            self.vault_index.backlinks_for(ap, &open_bufs)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let backlink_count = linked_backlinks.len();
+        let backlink_count = self
+            .backlinks_cache
+            .as_ref()
+            .map(|c| c.linked.len())
+            .unwrap_or(0);
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -3030,12 +3041,14 @@ impl VaultWindow {
             };
             if seg(ui, &bl_label, self.right_panel_backlinks) {
                 self.right_panel_backlinks = true;
-                self.vault_index.mark_dirty();
+                if self.watcher.is_none() {
+                    self.vault_index.mark_dirty();
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !self.right_panel_backlinks {
                     ui.label(
-                        RichText::new(format!("{}", headings.len()))
+                        RichText::new(format!("{headings_len}"))
                             .size(10.5)
                             .color(palette.text_muted),
                     );
@@ -3045,8 +3058,13 @@ impl VaultWindow {
         ui.add_space(8.0);
 
         if self.right_panel_backlinks {
+            self.ensure_backlinks_cache();
             let scroll_h = (ui.available_height() - 16.0).max(60.0);
             let mut open_hit: Option<(PathBuf, usize, Option<String>)> = None;
+            let (linked_backlinks, unlinked_mentions) = match self.backlinks_cache.as_ref() {
+                Some(c) => (c.linked.as_slice(), c.unlinked.as_slice()),
+                None => (&[][..], &[][..]),
+            };
             egui::ScrollArea::vertical()
                 .id_salt("backlinks_scroll")
                 .max_height(scroll_h)
@@ -3061,7 +3079,7 @@ impl VaultWindow {
                                 .color(palette.text_muted),
                         );
                     } else {
-                        for bl in &linked_backlinks {
+                        for bl in linked_backlinks {
                             let fr = egui::Frame::new()
                                 .fill(palette.bg_elevated)
                                 .stroke(Stroke::new(1.0, palette.border))
@@ -3136,7 +3154,7 @@ impl VaultWindow {
                             self.show_unlinked_mentions = !self.show_unlinked_mentions;
                         }
                         if self.show_unlinked_mentions {
-                            for m in &unlinked_mentions {
+                            for m in unlinked_mentions {
                                 let fr = egui::Frame::new()
                                     .fill(palette.bg_input)
                                     .stroke(Stroke::new(1.0, palette.border_subtle))
@@ -3190,6 +3208,12 @@ impl VaultWindow {
         let mut jump_target: Option<usize> = None;
         let stats_reserved_h = 132.0;
         let scroll_h = (ui.available_height() - stats_reserved_h).max(40.0);
+
+        let headings: &[OutlineHeading] = self
+            .outline_cache
+            .as_ref()
+            .map(|c| c.headings.as_slice())
+            .unwrap_or(&[]);
 
         egui::ScrollArea::vertical()
             .id_salt("outline_scroll")
@@ -3315,7 +3339,146 @@ impl VaultWindow {
         });
     }
 
+    fn ensure_doc_stats_cache(&mut self, tab_idx: usize) {
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            self.outline_cache = None;
+            return;
+        };
+        let TabContent::Markdown { doc, .. } = &tab.content else {
+            return;
+        };
+        let hash = doc.content_hash;
+        if self
+            .outline_cache
+            .as_ref()
+            .is_some_and(|c| c.path == tab.path && c.content_hash == hash)
+        {
+            return;
+        }
+        let mut headings = Vec::new();
+        let mut math_blocks = 0usize;
+        let mut inline_maths = 0usize;
+        let mut paragraphs = 0usize;
+        for b in &doc.blocks {
+            match &b.kind {
+                BlockKind::Heading { level, marker_len } => {
+                    let raw = doc.slice_string(b.byte_start, b.byte_end);
+                    let title = raw
+                        .get(*marker_len..)
+                        .unwrap_or(&raw)
+                        .trim()
+                        .to_string();
+                    if !title.is_empty() {
+                        headings.push(OutlineHeading {
+                            level: *level,
+                            title,
+                            byte_start: b.byte_start,
+                        });
+                    }
+                }
+                BlockKind::MathBlock { .. } => math_blocks += 1,
+                BlockKind::Empty => {}
+                _ => paragraphs += 1,
+            }
+            for s in &b.inlines {
+                if matches!(s.kind, InlineSpanKind::Math { .. }) {
+                    inline_maths += 1;
+                }
+            }
+        }
+        let total_chars = doc.len_chars();
+        let read_mins = ((total_chars as f32) / 360.0).ceil().max(1.0) as usize;
+        self.outline_cache = Some(DocStatsCache {
+            path: tab.path.clone(),
+            content_hash: hash,
+            headings,
+            math_blocks,
+            inline_maths,
+            paragraphs,
+            total_chars,
+            read_mins,
+        });
+    }
+
+    fn ensure_backlinks_cache(&mut self) {
+        let Some(ap) = self.tabs.get(self.active_tab_idx).map(|t| t.path.clone()) else {
+            self.backlinks_cache = None;
+            return;
+        };
+        self.vault_index.ensure_fresh();
+        let idx_ver = self.vault_index.version();
+        let include_overlays = self.right_panel_backlinks;
+        let mut overlay_sig: Vec<(PathBuf, u64)> = if include_overlays {
+            self.tabs
+                .iter()
+                .filter_map(|t| match &t.content {
+                    TabContent::Markdown { doc, .. } if doc.is_dirty() && t.path != ap => {
+                        Some((t.path.clone(), doc.content_hash))
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if overlay_sig.len() > 1 {
+            overlay_sig.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+
+        let cache_hit = self.backlinks_cache.as_ref().is_some_and(|c| {
+            c.target_path == ap
+                && c.vault_index_version == idx_ver
+                && (!include_overlays || c.include_overlays)
+                && if include_overlays {
+                    c.overlay_sig == overlay_sig
+                } else {
+                    true
+                }
+        });
+        if cache_hit {
+            return;
+        }
+
+        let open_bufs: Vec<(PathBuf, String)> = if include_overlays && !overlay_sig.is_empty() {
+            self.tabs
+                .iter()
+                .filter_map(|t| match &t.content {
+                    TabContent::Markdown { doc, .. } if doc.is_dirty() && t.path != ap => {
+                        Some((t.path.clone(), doc.full_text()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let (linked, unlinked) =
+            self.vault_index
+                .backlinks_for_with_options(&ap, &open_bufs, include_overlays);
+        self.backlinks_cache = Some(BacklinksCache {
+            target_path: ap,
+            vault_index_version: idx_ver,
+            include_overlays,
+            overlay_sig,
+            linked,
+            unlinked,
+        });
+    }
+
     fn render_status_bar(&mut self, ui: &mut egui::Ui) {
+        let is_active_md = self
+            .tabs
+            .get(self.active_tab_idx)
+            .is_some_and(|t| matches!(t.content, TabContent::Markdown { .. }));
+        if is_active_md {
+            self.ensure_doc_stats_cache(self.active_tab_idx);
+        }
+        let cached_formulas = self
+            .outline_cache
+            .as_ref()
+            .map(|c| c.math_blocks + c.inline_maths)
+            .unwrap_or(0);
         let palette = self.palette.clone();
         let frame = egui::Frame::new()
             .fill(palette.bg_sidebar)
@@ -3329,19 +3492,7 @@ impl VaultWindow {
                         TabContent::Markdown { doc, .. } => {
                             let (line, col) = doc.line_col(doc.cursor_byte);
                             let chars = doc.len_chars();
-                            let formulas: usize = doc
-                                .blocks
-                                .iter()
-                                .map(|b| {
-                                    usize::from(matches!(b.kind, BlockKind::MathBlock { .. }))
-                                        + b.inlines
-                                            .iter()
-                                            .filter(|s| {
-                                                matches!(s.kind, InlineSpanKind::Math { .. })
-                                            })
-                                            .count()
-                                })
-                                .sum();
+                            let formulas = cached_formulas;
 
                             ui.label(
                                 RichText::new(format!("行 {line}, 列 {col}"))
@@ -4144,7 +4295,9 @@ impl VaultWindow {
                             self.config.zen_mode = false;
                             self.config.outline_open = true;
                             self.right_panel_backlinks = true;
-                            self.vault_index.mark_dirty();
+                            if self.watcher.is_none() {
+                                self.vault_index.mark_dirty();
+                            }
                             self.save_config();
                         }
                         "insert_def" => self.insert_snippet_at_cursor("\n> [!definition] 定义标题\n> 在此输入定义内容与公式 $x \\in X$。\n\n"),

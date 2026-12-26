@@ -1,12 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use egui::{ColorImage, Context, TextureHandle, TextureOptions, Vec2};
 
 const MAX_IMAGE_CACHE: usize = 64;
 const MAX_PDF_EMBED_CACHE: usize = 24;
+const MAX_TRANSCLUSION_CACHE: usize = 64;
+const MAX_RESOLVE_CACHE: usize = 512;
+const EXTERNAL_MTIME_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 pub fn is_image_path(path: &Path) -> bool {
     path.extension()
@@ -122,6 +125,57 @@ pub struct CachedImage {
     pub texture: TextureHandle,
     pub size_px: Vec2,
     mtime: Option<SystemTime>,
+    last_mtime_check: Instant,
+    last_used: u64,
+}
+
+enum ImageEntry {
+    Ready(CachedImage),
+    Failed {
+        error: String,
+        mtime: Option<SystemTime>,
+        last_mtime_check: Instant,
+        last_used: u64,
+    },
+}
+
+pub enum ImageSnapshot {
+    Ready { texture: TextureHandle, size_px: Vec2 },
+    Loading,
+    Failed(String),
+}
+
+struct ImageDecodeJob {
+    path: PathBuf,
+    generation: u64,
+    ctx: Context,
+    viewport_id: egui::ViewportId,
+}
+
+struct ImageDecodeResult {
+    path: PathBuf,
+    generation: u64,
+    mtime: Option<SystemTime>,
+    result: Result<(u32, u32, Vec<u8>), String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ResolveKey {
+    target: String,
+    current_dir: Option<PathBuf>,
+    vault_root: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TransclusionKey {
+    path: PathBuf,
+    anchor: Option<String>,
+}
+
+struct TransclusionEntry {
+    value: Option<(String, Vec<String>)>,
+    mtime: Option<SystemTime>,
+    last_mtime_check: Instant,
     last_used: u64,
 }
 
@@ -135,12 +189,14 @@ struct PdfEmbedKey {
 
 struct PdfEmbedJob {
     key: PdfEmbedKey,
+    generation: u64,
     ctx: Context,
     viewport_id: egui::ViewportId,
 }
 
 struct PdfEmbedResult {
     key: PdfEmbedKey,
+    generation: u64,
     result: Result<(u32, u32, Vec<u8>, usize, Vec2), String>,
 }
 
@@ -166,7 +222,13 @@ pub struct PdfEmbedSnapshot {
 
 pub struct MediaRenderer {
     frame: u64,
-    images: HashMap<PathBuf, Result<CachedImage, (String, Option<SystemTime>, u64)>>,
+    vault_root: Option<PathBuf>,
+    path_gen: HashMap<PathBuf, u64>,
+    global_gen: u64,
+    resolve_cache: HashMap<ResolveKey, (Option<PathBuf>, u64)>,
+    images: HashMap<PathBuf, ImageEntry>,
+    image_in_flight: HashSet<PathBuf>,
+    transclusions: HashMap<TransclusionKey, TransclusionEntry>,
     pdf_embeds: HashMap<PdfEmbedKey, PdfEmbedEntry>,
     pdf_page_counts: HashMap<PathBuf, usize>,
     pdf_in_flight: HashSet<PdfEmbedKey>,
@@ -174,6 +236,8 @@ pub struct MediaRenderer {
     pdf_page_overrides: HashMap<(PathBuf, usize), usize>,
     /// Per-embed ephemeral dark-invert override.
     pdf_invert_overrides: HashMap<(PathBuf, usize), bool>,
+    img_job_tx: Option<Sender<ImageDecodeJob>>,
+    img_res_rx: Option<Receiver<ImageDecodeResult>>,
     job_tx: Option<Sender<PdfEmbedJob>>,
     res_rx: Option<Receiver<PdfEmbedResult>>,
 }
@@ -200,7 +264,40 @@ impl MediaRenderer {
                     );
                     let ctx = job.ctx.clone();
                     let viewport_id = job.viewport_id;
-                    if rtx.send(PdfEmbedResult { key: job.key, result: res }).is_err() {
+                    if rtx
+                        .send(PdfEmbedResult {
+                            key: job.key,
+                            generation: job.generation,
+                            result: res,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    ctx.request_repaint_of(viewport_id);
+                }
+            })
+            .is_ok();
+
+        let (ijtx, ijrx) = mpsc::channel::<ImageDecodeJob>();
+        let (irtx, irrx) = mpsc::channel::<ImageDecodeResult>();
+        let img_spawned = std::thread::Builder::new()
+            .name("image-decode".to_string())
+            .spawn(move || {
+                while let Ok(job) = ijrx.recv() {
+                    let mtime = std::fs::metadata(&job.path).ok().and_then(|m| m.modified().ok());
+                    let res = decode_image_rgba(&job.path, 2000);
+                    let ctx = job.ctx.clone();
+                    let viewport_id = job.viewport_id;
+                    if irtx
+                        .send(ImageDecodeResult {
+                            path: job.path,
+                            generation: job.generation,
+                            mtime,
+                            result: res,
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                     ctx.request_repaint_of(viewport_id);
@@ -210,19 +307,134 @@ impl MediaRenderer {
 
         Self {
             frame: 0,
+            vault_root: None,
+            path_gen: HashMap::new(),
+            global_gen: 0,
+            resolve_cache: HashMap::new(),
             images: HashMap::new(),
+            image_in_flight: HashSet::new(),
+            transclusions: HashMap::new(),
             pdf_embeds: HashMap::new(),
             pdf_page_counts: HashMap::new(),
             pdf_in_flight: HashSet::new(),
             pdf_page_overrides: HashMap::new(),
             pdf_invert_overrides: HashMap::new(),
+            img_job_tx: if img_spawned { Some(ijtx) } else { None },
+            img_res_rx: if img_spawned { Some(irrx) } else { None },
             job_tx: if spawned { Some(jtx) } else { None },
             res_rx: if spawned { Some(rrx) } else { None },
         }
     }
 
+    pub fn set_vault_root(&mut self, root: Option<PathBuf>) {
+        self.vault_root = root;
+        self.resolve_cache.clear();
+        self.transclusions.clear();
+        self.images.clear();
+        self.pdf_embeds.clear();
+        self.pdf_page_counts.clear();
+        self.path_gen.clear();
+        self.global_gen = self.global_gen.wrapping_add(1);
+    }
+
+    pub fn invalidate_resolved_paths(&mut self) {
+        self.resolve_cache.clear();
+    }
+
+    pub fn invalidate_paths(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut touched: HashSet<PathBuf> = HashSet::new();
+        for p in paths {
+            touched.insert(p.clone());
+            let entry = self.path_gen.entry(p.clone()).or_insert(0);
+            *entry = (*entry).max(self.global_gen).wrapping_add(1);
+            self.images.remove(p);
+            self.pdf_page_counts.remove(p);
+        }
+        self.transclusions.retain(|k, _| !touched.contains(&k.path));
+        self.pdf_embeds.retain(|k, _| !touched.contains(&k.path));
+    }
+
+    fn current_gen(&self, path: &Path) -> u64 {
+        self.path_gen.get(path).copied().unwrap_or(self.global_gen)
+    }
+
+    fn is_inside_vault(&self, path: &Path) -> bool {
+        self.vault_root
+            .as_deref()
+            .is_some_and(|root| path.starts_with(root))
+    }
+
+    pub fn resolve_embed_path_cached(
+        &mut self,
+        raw_target: &str,
+        current_file: Option<&Path>,
+        vault_root: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let key = ResolveKey {
+            target: raw_target.to_string(),
+            current_dir: current_file.and_then(|p| p.parent()).map(Path::to_path_buf),
+            vault_root: vault_root.map(Path::to_path_buf),
+        };
+        if let Some((cached, last_used)) = self.resolve_cache.get_mut(&key) {
+            *last_used = self.frame;
+            return cached.clone();
+        }
+        let resolved = resolve_embed_path(raw_target, current_file, vault_root);
+        self.resolve_cache.insert(key, (resolved.clone(), self.frame));
+        resolved
+    }
+
     pub fn begin_frame(&mut self, ctx: &Context) {
         self.frame = self.frame.wrapping_add(1);
+
+        let mut img_results = Vec::new();
+        if let Some(rx) = &self.img_res_rx {
+            while let Ok(r) = rx.try_recv() {
+                img_results.push(r);
+            }
+        }
+        for r in img_results {
+            self.image_in_flight.remove(&r.path);
+            if r.generation != self.current_gen(&r.path) {
+                continue;
+            }
+            let now = Instant::now();
+            match r.result {
+                Ok((w, h, rgba)) => {
+                    let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                    let tex = ctx.load_texture(
+                        format!("img:{}", r.path.display()),
+                        img,
+                        TextureOptions::LINEAR,
+                    );
+                    self.images.insert(
+                        r.path,
+                        ImageEntry::Ready(CachedImage {
+                            texture: tex,
+                            size_px: Vec2::new(w as f32, h as f32),
+                            mtime: r.mtime,
+                            last_mtime_check: now,
+                            last_used: self.frame,
+                        }),
+                    );
+                }
+                Err(error) => {
+                    self.images.insert(
+                        r.path,
+                        ImageEntry::Failed {
+                            error,
+                            mtime: r.mtime,
+                            last_mtime_check: now,
+                            last_used: self.frame,
+                        },
+                    );
+                }
+            }
+        }
+
         let mut results = Vec::new();
         if let Some(rx) = &self.res_rx {
             while let Ok(r) = rx.try_recv() {
@@ -231,6 +443,9 @@ impl MediaRenderer {
         }
         for r in results {
             self.pdf_in_flight.remove(&r.key);
+            if r.generation != self.current_gen(&r.key.path) {
+                continue;
+            }
             match r.result {
                 Ok((w, h, rgba, total_pages, _pt)) => {
                     self.pdf_page_counts.insert(r.key.path.clone(), total_pages);
@@ -271,8 +486,8 @@ impl MediaRenderer {
                 .iter()
                 .map(|(k, v)| {
                     let lu = match v {
-                        Ok(c) => c.last_used,
-                        Err((_, _, t)) => *t,
+                        ImageEntry::Ready(c) => c.last_used,
+                        ImageEntry::Failed { last_used, .. } => *last_used,
                     };
                     (k.clone(), lu)
                 })
@@ -301,50 +516,138 @@ impl MediaRenderer {
                 self.pdf_embeds.remove(&k);
             }
         }
+        if self.transclusions.len() > MAX_TRANSCLUSION_CACHE {
+            let mut items: Vec<(TransclusionKey, u64)> = self
+                .transclusions
+                .iter()
+                .map(|(k, v)| (k.clone(), v.last_used))
+                .collect();
+            items.sort_by_key(|(_, lu)| *lu);
+            let remove_n = self.transclusions.len() - MAX_TRANSCLUSION_CACHE;
+            for (k, _) in items.into_iter().take(remove_n) {
+                self.transclusions.remove(&k);
+            }
+        }
+        if self.resolve_cache.len() > MAX_RESOLVE_CACHE {
+            let mut items: Vec<(ResolveKey, u64)> = self
+                .resolve_cache
+                .iter()
+                .map(|(k, (_, lu))| (k.clone(), *lu))
+                .collect();
+            items.sort_by_key(|(_, lu)| *lu);
+            let remove_n = self.resolve_cache.len() - MAX_RESOLVE_CACHE;
+            for (k, _) in items.into_iter().take(remove_n) {
+                self.resolve_cache.remove(&k);
+            }
+        }
     }
 
-    pub fn get_image(&mut self, ctx: &Context, path: &Path) -> Result<(TextureHandle, Vec2), String> {
-        let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+    pub fn get_image_async(&mut self, ctx: &Context, path: &Path) -> ImageSnapshot {
+        let inside_vault = self.is_inside_vault(path);
+        let now = Instant::now();
+        let mut stale = false;
         if let Some(entry) = self.images.get_mut(path) {
-            match entry {
-                Ok(cached) if cached.mtime == mtime => {
-                    cached.last_used = self.frame;
-                    return Ok((cached.texture.clone(), cached.size_px));
+            let (cached_mtime, last_check) = match entry {
+                ImageEntry::Ready(c) => (c.mtime, &mut c.last_mtime_check),
+                ImageEntry::Failed {
+                    mtime,
+                    last_mtime_check,
+                    ..
+                } => (*mtime, last_mtime_check),
+            };
+            if !inside_vault && now.duration_since(*last_check) >= EXTERNAL_MTIME_POLL_INTERVAL {
+                *last_check = now;
+                let disk_mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+                if disk_mtime != cached_mtime {
+                    stale = true;
                 }
-                Err((msg, cached_mtime, last_used)) if *cached_mtime == mtime => {
-                    *last_used = self.frame;
-                    return Err(msg.clone());
-                }
-                _ => {}
             }
+            if !stale {
+                return match entry {
+                    ImageEntry::Ready(cached) => {
+                        cached.last_used = self.frame;
+                        ImageSnapshot::Ready {
+                            texture: cached.texture.clone(),
+                            size_px: cached.size_px,
+                        }
+                    }
+                    ImageEntry::Failed { error, last_used, .. } => {
+                        *last_used = self.frame;
+                        ImageSnapshot::Failed(error.clone())
+                    }
+                };
+            }
+        }
+        if stale {
+            self.images.remove(path);
+            let entry = self.path_gen.entry(path.to_path_buf()).or_insert(0);
+            *entry = (*entry).max(self.global_gen).wrapping_add(1);
         }
 
-        match decode_image_rgba(path, 2000) {
-            Ok((w, h, rgba)) => {
-                let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-                let tex = ctx.load_texture(
-                    format!("img:{}", path.display()),
-                    img,
-                    TextureOptions::LINEAR,
-                );
-                let sz = Vec2::new(w as f32, h as f32);
-                self.images.insert(
-                    path.to_path_buf(),
-                    Ok(CachedImage {
-                        texture: tex.clone(),
-                        size_px: sz,
-                        mtime,
-                        last_used: self.frame,
-                    }),
-                );
-                Ok((tex, sz))
-            }
-            Err(e) => {
-                self.images
-                    .insert(path.to_path_buf(), Err((e.clone(), mtime, self.frame)));
-                Err(e)
+        if !self.image_in_flight.contains(path) {
+            if let Some(tx) = &self.img_job_tx {
+                let generation = self.current_gen(path);
+                self.image_in_flight.insert(path.to_path_buf());
+                let _ = tx.send(ImageDecodeJob {
+                    path: path.to_path_buf(),
+                    generation,
+                    ctx: ctx.clone(),
+                    viewport_id: ctx.viewport_id(),
+                });
             }
         }
+        ImageSnapshot::Loading
+    }
+
+    pub fn get_note_transclusion(
+        &mut self,
+        path: &Path,
+        anchor: Option<&str>,
+    ) -> Option<(&str, &[String])> {
+        let inside_vault = self.is_inside_vault(path);
+        let now = Instant::now();
+        let key = TransclusionKey {
+            path: path.to_path_buf(),
+            anchor: anchor.map(str::to_string),
+        };
+        let mut stale = false;
+        if let Some(entry) = self.transclusions.get_mut(&key) {
+            if !inside_vault
+                && now.duration_since(entry.last_mtime_check) >= EXTERNAL_MTIME_POLL_INTERVAL
+            {
+                entry.last_mtime_check = now;
+                let disk_mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+                if disk_mtime != entry.mtime {
+                    stale = true;
+                }
+            }
+            if !stale {
+                entry.last_used = self.frame;
+            }
+        } else {
+            stale = true;
+        }
+        if stale {
+            let mtime = if inside_vault {
+                None
+            } else {
+                std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+            };
+            let value = load_note_transclusion(path, anchor);
+            self.transclusions.insert(
+                key.clone(),
+                TransclusionEntry {
+                    value,
+                    mtime,
+                    last_mtime_check: now,
+                    last_used: self.frame,
+                },
+            );
+        }
+        self.transclusions
+            .get(&key)
+            .and_then(|e| e.value.as_ref())
+            .map(|(title, lines)| (title.as_str(), lines.as_slice()))
     }
 
     pub fn embed_page_override(&self, doc_path: &Path, block_start: usize, default_page_0: usize) -> usize {
@@ -417,9 +720,11 @@ impl MediaRenderer {
 
         if !self.pdf_in_flight.contains(&key) {
             if let Some(tx) = &self.job_tx {
+                let generation = self.current_gen(&key.path);
                 self.pdf_in_flight.insert(key.clone());
                 let _ = tx.send(PdfEmbedJob {
                     key,
+                    generation,
                     ctx: ctx.clone(),
                     viewport_id: ctx.viewport_id(),
                 });
@@ -687,4 +992,48 @@ pub fn load_note_transclusion(path: &Path, anchor: Option<&str>) -> Option<(Stri
         .map(|l| l.to_string())
         .collect();
     Some((title, preview))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caches_embed_resolution_and_transclusions_with_invalidation() {
+        let dir = std::env::temp_dir().join(format!("obsidian_rs_media_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let note = dir.join("embed.md");
+        std::fs::write(&note, "# Title\nfirst line\n").unwrap();
+
+        let mut media = MediaRenderer::new();
+        media.set_vault_root(Some(dir.clone()));
+
+        // Negative resolution is cached until invalidated.
+        assert!(media.resolve_embed_path_cached("later.md", Some(&note), Some(&dir)).is_none());
+        let later = dir.join("later.md");
+        std::fs::write(&later, "# Later\nhello\n").unwrap();
+        assert!(media.resolve_embed_path_cached("later.md", Some(&note), Some(&dir)).is_none());
+        media.invalidate_resolved_paths();
+        assert_eq!(
+            media.resolve_embed_path_cached("later.md", Some(&note), Some(&dir)),
+            Some(later.clone())
+        );
+
+        // Transclusion is cached until the file path is invalidated.
+        let (t0, lines0) = media.get_note_transclusion(&note, None).unwrap();
+        assert_eq!(t0, "embed");
+        assert!(lines0.iter().any(|l| l == "first line"));
+
+        std::fs::write(&note, "# Title\nupdated line\n").unwrap();
+        let (_, lines_cached) = media.get_note_transclusion(&note, None).unwrap();
+        assert!(lines_cached.iter().any(|l| l == "first line"));
+
+        media.invalidate_paths(std::slice::from_ref(&note));
+        let (_, lines_new) = media.get_note_transclusion(&note, None).unwrap();
+        assert!(lines_new.iter().any(|l| l == "updated line"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

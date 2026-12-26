@@ -21,7 +21,7 @@ use crate::icons::{paint_icon, Icon};
 use crate::macros::MacroRegistry;
 use crate::math_renderer::MathRenderer;
 use crate::media_renderer::{
-    is_image_path, is_markdown_path, load_note_transclusion, resolve_embed_path, MediaRenderer,
+    is_image_path, is_markdown_path, resolve_embed_path, ImageSnapshot, MediaRenderer,
 };
 use crate::mermaid::{is_mermaid_lang, layout_mermaid, paint_diagram_egui};
 use crate::pdf_viewer::is_pdf_path;
@@ -3002,7 +3002,11 @@ impl LivePreviewEditor {
         card_buttons: &mut Vec<CardButtonHit>,
         hover_pointer: &mut bool,
     ) -> f32 {
-        let resolved = resolve_embed_path(target, extra.doc_path, extra.vault_root);
+        let resolved = if let Some(media) = extra.media.as_deref_mut() {
+            media.resolve_embed_path_cached(target, extra.doc_path, extra.vault_root)
+        } else {
+            resolve_embed_path(target, extra.doc_path, extra.vault_root)
+        };
         let Some(path) = resolved else {
             let h = 42.0;
             let rect = Rect::from_min_size(Pos2::new(col_left, screen_y + 4.0), Vec2::new(col_width, h));
@@ -3032,8 +3036,11 @@ impl LivePreviewEditor {
             let Some(media) = extra.media.as_deref_mut() else {
                 return 40.0;
             };
-            match media.get_image(ui.ctx(), &path) {
-                Ok((tex, px_sz)) => {
+            match media.get_image_async(ui.ctx(), &path) {
+                ImageSnapshot::Ready {
+                    texture: tex,
+                    size_px: px_sz,
+                } => {
                     let nat_w = px_sz.x.max(1.0);
                     let aspect = (px_sz.y / nat_w).clamp(0.1, 6.0);
                     let draw_w = nat_w.min(target_w);
@@ -3075,7 +3082,16 @@ impl LivePreviewEditor {
                     });
                     return total_h + 10.0;
                 }
-                Err(e) => {
+                ImageSnapshot::Loading => {
+                    let h = 120.0;
+                    let rect = Rect::from_min_size(Pos2::new(col_left, screen_y + 4.0), Vec2::new(col_width, h));
+                    painter.rect_filled(rect, CornerRadius::same(7), palette.bg_code);
+                    painter.rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0, palette.border), StrokeKind::Inside);
+                    painter.text(rect.center(), Align2::CENTER_CENTER, "正在加载图片…", FontId::proportional(12.0), palette.text_muted);
+                    visual_rows.push(VisualRow::MathBlockCard { rect, block_byte_start: block.byte_start, block_byte_end: block.byte_end, inner_cursor_byte: block.byte_start, link_hits: Vec::new() });
+                    return h + 10.0;
+                }
+                ImageSnapshot::Failed(e) => {
                     let h = 40.0;
                     let rect = Rect::from_min_size(Pos2::new(col_left, screen_y + 4.0), Vec2::new(col_width, h));
                     painter.rect_filled(rect, CornerRadius::same(7), palette.bg_code);
@@ -3204,8 +3220,11 @@ impl LivePreviewEditor {
 
         // 3. Embedded Markdown note transclusion (`![[note]]` / `![[note#heading]]`)
         if is_markdown_path(&path) {
+            let Some(media) = extra.media.as_deref_mut() else {
+                return 36.0;
+            };
             let anchor = target.split_once('#').map(|(_, f)| f);
-            let Some((title, lines)) = load_note_transclusion(&path, anchor) else {
+            let Some((title, lines)) = media.get_note_transclusion(&path, anchor) else {
                 return 36.0;
             };
             let header_h = 28.0;
@@ -3219,7 +3238,7 @@ impl LivePreviewEditor {
             painter.text(
                 Pos2::new(card_rect.left() + 14.0, card_rect.top() + header_h * 0.52),
                 Align2::LEFT_CENTER,
-                &title,
+                title,
                 FontId::proportional(12.0),
                 palette.link,
             );
