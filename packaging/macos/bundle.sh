@@ -44,11 +44,18 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$ROOT_DIR/target/release/obsidian-rs" "$APP_BUNDLE/Contents/MacOS/obsidian-rs"
 chmod +x "$APP_BUNDLE/Contents/MacOS/obsidian-rs"
 cp "$SCRIPT_DIR/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+plutil -lint "$APP_BUNDLE/Contents/Info.plist"
 cp "$SCRIPT_DIR/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
 echo "==> Ad-hoc signing $APP_BUNDLE..."
 codesign --force --deep --sign - "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
+
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [[ -x "$LSREGISTER" ]]; then
+    echo "==> Registering $APP_BUNDLE with LaunchServices..."
+    "$LSREGISTER" -f "$APP_BUNDLE"
+fi
 
 echo "==> Done:"
 du -sh "$APP_BUNDLE"

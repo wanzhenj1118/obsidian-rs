@@ -163,6 +163,7 @@ struct SharedAppState {
     open_requests: Vec<(PathBuf, Option<Pos2>)>,
     focus_requests: Vec<ViewportId>,
     closed_viewports: Vec<ViewportId>,
+    last_focused_viewport: Option<ViewportId>,
     settings_rev: u64,
 }
 
@@ -213,6 +214,49 @@ pub fn vault_window_title(vault_path: &Path) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or("未命名仓库");
     format!("{name} — Obsidian-RS")
+}
+
+fn is_known_document_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "md" | "markdown" | "txt" | "tex" | "pdf"
+            )
+        })
+}
+
+/// Splits CLI positional arguments into vault directories and document files.
+pub fn classify_cli_args(args: &[String]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut vaults = Vec::new();
+    let mut files = Vec::new();
+    for arg in args {
+        if arg.starts_with('-') || arg.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(arg);
+        if path.is_dir() {
+            vaults.push(path);
+        } else if path.is_file() || is_known_document_ext(&path) {
+            files.push(path);
+        } else {
+            vaults.push(path);
+        }
+    }
+    (vaults, files)
+}
+
+/// Returns the viewport whose canonical vault root is the deepest ancestor of `file_path`.
+pub fn find_best_vault_viewport<'a>(
+    vaults: impl IntoIterator<Item = (ViewportId, &'a Path)>,
+    file_path: &Path,
+) -> Option<ViewportId> {
+    vaults
+        .into_iter()
+        .filter(|(_, root)| file_path.starts_with(root))
+        .max_by_key(|(_, root)| root.components().count())
+        .map(|(vp_id, _)| vp_id)
 }
 
 pub fn resolve_initial_vaults(cli_vault: Option<PathBuf>, cfg: &AppConfig) -> Vec<PathBuf> {
@@ -292,6 +336,8 @@ impl ObsidianApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         cli_vault: Option<PathBuf>,
+        cli_extra_vaults: Vec<PathBuf>,
+        cli_files: Vec<PathBuf>,
         launch_instant: Instant,
     ) -> Self {
         if std::env::var_os("OBSIDIAN_RS_LOG_PERF").is_some() {
@@ -300,6 +346,7 @@ impl ObsidianApp {
                 launch_instant.elapsed().as_secs_f32() * 1000.0
             );
         }
+        crate::macos_open::set_egui_ctx(cc.egui_ctx.clone());
         let mut config = AppConfig::load();
         let theme_id = ThemeId::from_str_or_dark(&config.theme_id, config.dark_mode);
         config.theme_id = theme_id.as_str().to_string();
@@ -331,6 +378,7 @@ impl ObsidianApp {
             open_requests: Vec::new(),
             focus_requests: Vec::new(),
             closed_viewports: Vec::new(),
+            last_focused_viewport: Some(ViewportId::ROOT),
             settings_rev: 0,
         }));
 
@@ -370,10 +418,21 @@ impl ObsidianApp {
             app.root_window = Some(root_vp);
         }
 
+        for (i, vp) in cli_extra_vaults.into_iter().enumerate() {
+            let offset = 36.0 * ((app.children.len() + i + 1) as f32);
+            app.spawn_child_vault(vp, Some(Pos2::new(80.0 + offset, 60.0 + offset)));
+        }
+
         let mut s = app.shared.lock().unwrap();
         s.sync_open_vaults_into_config();
         s.config.save();
         drop(s);
+
+        let mut pending = cli_files;
+        pending.extend(crate::macos_open::take_pending_paths());
+        if !pending.is_empty() {
+            app.open_external_paths(pending);
+        }
 
         app
     }
@@ -413,6 +472,104 @@ impl ObsidianApp {
         self.egui_ctx.request_repaint_of(viewport_id);
     }
 
+    fn is_viewport_alive(&self, vp_id: ViewportId) -> bool {
+        if vp_id == ViewportId::ROOT {
+            return self.root_window.is_some();
+        }
+        self.children.iter().any(|c| c.viewport_id == vp_id)
+    }
+
+    fn fallback_viewport(&self) -> Option<ViewportId> {
+        let last_focused = self.shared.lock().unwrap().last_focused_viewport;
+        if let Some(vp_id) = last_focused.filter(|id| self.is_viewport_alive(*id)) {
+            return Some(vp_id);
+        }
+        if self.root_window.is_some() {
+            return Some(ViewportId::ROOT);
+        }
+        self.children.first().map(|c| c.viewport_id)
+    }
+
+    fn target_viewport_for_external_file(&self, canonical: &Path) -> Option<ViewportId> {
+        let mut vaults: Vec<(ViewportId, PathBuf)> = Vec::new();
+        if let Some(root) = &self.root_window {
+            if let Some(vr) = &root.vault_root {
+                vaults.push((ViewportId::ROOT, vr.clone()));
+            }
+        }
+        for child in &self.children {
+            if let Some(vr) = child.window.lock().unwrap().vault_root.clone() {
+                vaults.push((child.viewport_id, vr));
+            }
+        }
+        if let Some(best) = find_best_vault_viewport(
+            vaults.iter().map(|(id, p)| (*id, p.as_path())),
+            canonical,
+        ) {
+            return Some(best);
+        }
+        self.fallback_viewport()
+    }
+
+    fn open_file_in_viewport(&mut self, vp_id: ViewportId, path: PathBuf) {
+        if vp_id == ViewportId::ROOT {
+            if let Some(root) = &mut self.root_window {
+                root.open_file(path);
+            } else {
+                return;
+            }
+        } else if let Some(child) = self.children.iter().find(|c| c.viewport_id == vp_id) {
+            child.window.lock().unwrap().open_file(path);
+        } else {
+            return;
+        }
+        self.shared.lock().unwrap().last_focused_viewport = Some(vp_id);
+        self.egui_ctx
+            .send_viewport_cmd_to(vp_id, ViewportCommand::Visible(true));
+        self.egui_ctx
+            .send_viewport_cmd_to(vp_id, ViewportCommand::Minimized(false));
+        self.egui_ctx
+            .send_viewport_cmd_to(vp_id, ViewportCommand::Focus);
+        self.egui_ctx.request_repaint_of(vp_id);
+    }
+
+    fn toast_in_fallback_viewport(&mut self, msg: String) {
+        let Some(vp_id) = self.fallback_viewport() else {
+            return;
+        };
+        if vp_id == ViewportId::ROOT {
+            if let Some(root) = &mut self.root_window {
+                root.set_toast(msg);
+            }
+        } else if let Some(child) = self.children.iter().find(|c| c.viewport_id == vp_id) {
+            child.window.lock().unwrap().set_toast(msg);
+        }
+        self.egui_ctx.request_repaint_of(vp_id);
+    }
+
+    fn open_external_paths(&mut self, paths: Vec<PathBuf>) {
+        let mut seen = HashSet::new();
+        for raw in paths {
+            let canonical = std::fs::canonicalize(&raw).unwrap_or(raw);
+            if !seen.insert(canonical.clone()) {
+                continue;
+            }
+            if canonical.is_dir() {
+                self.spawn_child_vault(canonical, None);
+            } else if canonical.is_file() {
+                if let Some(vp_id) = self.target_viewport_for_external_file(&canonical) {
+                    self.open_file_in_viewport(vp_id, canonical);
+                }
+            } else {
+                let name = canonical
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("文件");
+                self.toast_in_fallback_viewport(format!("无法打开：{name}（文件不存在）"));
+            }
+        }
+    }
+
     fn process_shared_requests(&mut self, ctx: &egui::Context) {
         let (open_requests, focus_requests, closed_viewports) = {
             let mut s = self.shared.lock().unwrap();
@@ -438,6 +595,20 @@ impl ObsidianApp {
             self.spawn_child_vault(vault_path, pos);
         }
 
+        let external_paths = crate::macos_open::take_pending_paths();
+        if !external_paths.is_empty() {
+            self.open_external_paths(external_paths);
+        }
+
+        if crate::macos_open::take_reopen_requested() {
+            if let Some(vp_id) = self.fallback_viewport() {
+                ctx.send_viewport_cmd_to(vp_id, ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd_to(vp_id, ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd_to(vp_id, ViewportCommand::Focus);
+                ctx.request_repaint_of(vp_id);
+            }
+        }
+
         // If the root window was closed while child windows were open, exit once the last child closes.
         if self.root_window.is_none() && self.children.is_empty() && !self.exiting {
             self.exiting = true;
@@ -453,6 +624,10 @@ impl ObsidianApp {
             let builder = child.builder.clone();
             ctx.show_viewport_deferred(vp_id, builder, move |ui, _class| {
                 let child_ctx = ui.ctx().clone();
+                if child_ctx.input(|i| i.viewport().focused == Some(true)) {
+                    let win = win_arc.lock().unwrap();
+                    win.shared.lock().unwrap().last_focused_viewport = Some(vp_id);
+                }
                 let should_close = {
                     let mut win = win_arc.lock().unwrap();
                     let close_req = child_ctx.input(|i| i.viewport().close_requested());
@@ -943,9 +1118,16 @@ impl VaultWindow {
             self.save_config();
             return;
         }
-        let Ok(content) = std::fs::read_to_string(&canonical) else {
-            self.set_toast("无法读取文件");
-            return;
+        let content = match std::fs::read_to_string(&canonical) {
+            Ok(c) => c,
+            Err(e) => {
+                let name = canonical
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("文件");
+                self.set_toast(format!("无法读取文件 {name}: {e}"));
+                return;
+            }
         };
         let saved = self
             .shared
@@ -5471,6 +5653,9 @@ impl eframe::App for ObsidianApp {
         let mut close_root_now = false;
 
         if let Some(root) = &mut self.root_window {
+            if ctx.input(|i| i.viewport().focused == Some(true)) {
+                self.shared.lock().unwrap().last_focused_viewport = Some(ViewportId::ROOT);
+            }
             if close_root_req && !root.close_confirmed {
                 root.flush_auto_save_tabs();
                 if root.has_dirty_tabs() {
@@ -6385,6 +6570,7 @@ mod tests {
             open_requests: Vec::new(),
             focus_requests: Vec::new(),
             closed_viewports: Vec::new(),
+            last_focused_viewport: None,
             settings_rev: 0,
         };
         let v1 = ViewportId::from_hash_of("v1");
@@ -6398,5 +6584,43 @@ mod tests {
         assert!(s.open_vault_map.is_empty());
         assert_eq!(s.config.open_vaults, vec![PathBuf::from("/vault/b")]);
         assert_eq!(s.config.vault_path, Some(PathBuf::from("/vault/b")));
+    }
+
+    #[test]
+    fn classifies_cli_args_and_matches_deepest_vault() {
+        let dir = std::env::temp_dir().join(format!("obsidian_rs_cli_{}", std::process::id()));
+        let outer = dir.join("vault");
+        let inner = outer.join("subvault");
+        let file = inner.join("README.md");
+        let _ = std::fs::create_dir_all(&inner);
+        std::fs::write(&file, "# hi\n").unwrap();
+
+        let args = vec![
+            "--flag".to_string(),
+            outer.to_string_lossy().into_owned(),
+            file.to_string_lossy().into_owned(),
+            dir.join("missing.md").to_string_lossy().into_owned(),
+            dir.join("new-vault").to_string_lossy().into_owned(),
+        ];
+        let (vaults, files) = classify_cli_args(&args);
+        assert_eq!(vaults, vec![outer.clone(), dir.join("new-vault")]);
+        assert_eq!(files, vec![file.clone(), dir.join("missing.md")]);
+
+        let v_inner = ViewportId::from_hash_of("inner");
+        let mapping = [
+            (ViewportId::ROOT, outer.as_path()),
+            (v_inner, inner.as_path()),
+        ];
+        assert_eq!(find_best_vault_viewport(mapping, &file), Some(v_inner));
+        assert_eq!(
+            find_best_vault_viewport(mapping, &outer.join("top.md")),
+            Some(ViewportId::ROOT)
+        );
+        assert_eq!(
+            find_best_vault_viewport(mapping, Path::new("/tmp/outside.md")),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7,6 +7,7 @@ mod editor;
 mod file_tree;
 mod icons;
 mod link_rewrite;
+mod macos_open;
 mod macros;
 mod math_renderer;
 mod math_symbols;
@@ -35,7 +36,14 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    let cli_vault = args.get(1).filter(|a| !a.starts_with('-')).map(PathBuf::from);
+    // Install macOS NSApplicationDelegate open-URL handlers before eframe/winit
+    // creates the event loop and calls setDelegate:/finishLaunching.
+    macos_open::install();
+
+    let (cli_vaults, cli_files) = app::classify_cli_args(&args[1..]);
+    let mut cli_vault_iter = cli_vaults.into_iter();
+    let cli_vault = cli_vault_iter.next();
+    let cli_extra_vaults: Vec<PathBuf> = cli_vault_iter.collect();
     let cfg = AppConfig::load();
     let initial_vaults = app::resolve_initial_vaults(cli_vault.clone(), &cfg);
     let root_title = initial_vaults
@@ -56,7 +64,15 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Obsidian-RS",
         native_options,
-        Box::new(move |cc| Ok(Box::new(ObsidianApp::new(cc, cli_vault, launch_instant)))),
+        Box::new(move |cc| {
+            Ok(Box::new(ObsidianApp::new(
+                cc,
+                cli_vault,
+                cli_extra_vaults,
+                cli_files,
+                launch_instant,
+            )))
+        }),
     )
 }
 
