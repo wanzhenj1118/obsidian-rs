@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,10 +14,11 @@ use egui::{
 use crate::code_highlight::highlight_code_lines;
 use crate::config::MarkdownReadingState;
 use crate::document::{
-    parse_callout_body, parse_inlines, parse_page_fragment, Block, BlockKind, CalloutBodyItem,
-    CalloutFold, Document, InlineSpanKind, TableAlign,
+    parse_callout_body, parse_inlines, parse_list_prefix, parse_page_fragment, parse_quote_prefix,
+    Block, BlockKind, CalloutBodyItem, CalloutFold, Document, InlineSpanKind, TableAlign,
 };
 use crate::icons::{paint_icon, Icon};
+use crate::link_rewrite::ValidLinkSet;
 use crate::macros::MacroRegistry;
 use crate::math_renderer::MathRenderer;
 use crate::media_renderer::{
@@ -78,6 +79,8 @@ pub enum EditorAction {
     OpenLink { target: String, is_wikilink: bool },
     CursorOrContentChanged,
     CopyText { text: String, toast: String },
+    ImagePasted { path: PathBuf, wiki_target: String },
+    Toast(String),
 }
 
 pub struct EditorExtra<'a> {
@@ -85,6 +88,9 @@ pub struct EditorExtra<'a> {
     pub vault_root: Option<&'a Path>,
     pub media: Option<&'a mut MediaRenderer>,
     pub allow_scroll: bool,
+    pub smart_pairing: bool,
+    pub attachments_folder: &'a str,
+    pub valid_links: Option<&'a ValidLinkSet>,
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +98,8 @@ enum CardButtonAction {
     CopyCode { block_start: usize, code: String },
     CopyHeadingAnchor { anchor: String },
     ToggleCalloutFold { hash: u64, default_collapsed: bool },
+    ToggleTaskItem { block_start: usize },
+    JumpFootnote { label: String, to_def: bool },
     SetEmbedPdfPage { block_start: usize, page_0: usize },
     ToggleEmbedPdfInvert { block_start: usize, current: bool },
     OpenLink { target: String, is_wikilink: bool },
@@ -137,11 +145,16 @@ enum VisualRow {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LinkPayload {
+    Url { target: String, is_wikilink: bool },
+    Footnote { label: String, to_def: bool },
+}
+
 #[derive(Debug, Clone)]
 struct LinkHit {
     rect: Rect,
-    target: String,
-    is_wikilink: bool,
+    payload: LinkPayload,
 }
 
 enum RowPiece {
@@ -162,8 +175,7 @@ enum RowPiece {
     },
     LinkHit {
         rect: Rect,
-        target: String,
-        is_wikilink: bool,
+        payload: LinkPayload,
     },
 }
 
@@ -416,6 +428,9 @@ impl LivePreviewEditor {
             vault_root: None,
             media: None,
             allow_scroll: true,
+            smart_pairing: true,
+            attachments_folder: "assets",
+            valid_links: None,
         };
         self.ui_with_extra(
             ui,
@@ -575,7 +590,7 @@ impl LivePreviewEditor {
             let prev_cursor = doc.cursor_byte;
             let prev_hash = doc.content_hash;
             let key_actions =
-                self.process_input_events(ui, doc, owns_ime, &mut cursor_moved_by_key);
+                self.process_input_events(ui, doc, owns_ime, extra, &mut cursor_moved_by_key);
             actions.extend(key_actions);
             if doc.cursor_byte != prev_cursor || doc.content_hash != prev_hash {
                 self.need_scroll_to_cursor = true;
@@ -910,10 +925,14 @@ impl LivePreviewEditor {
         ui: &mut Ui,
         doc: &mut Document,
         owns_ime: bool,
+        extra: &EditorExtra<'_>,
         cursor_moved_by_key: &mut bool,
     ) -> Vec<EditorAction> {
         let mut actions = Vec::new();
         let events = ui.input(|i| i.events.clone());
+        let has_nonempty_paste = events
+            .iter()
+            .any(|e| matches!(e, Event::Paste(t) if !t.is_empty()));
 
         for event in events {
             match event {
@@ -941,9 +960,15 @@ impl LivePreviewEditor {
                         if text.is_empty() && self.ime_preedit.is_none() {
                             continue;
                         }
+                        let had_preedit = self.ime_preedit.is_some();
                         self.ime_preedit = None;
                         if !text.is_empty() && text != "\n" && text != "\r" {
-                            doc.insert_text(&text);
+                            if !(extra.smart_pairing
+                                && !had_preedit
+                                && handle_smart_pairing_text(doc, &text))
+                            {
+                                doc.insert_text(&text);
+                            }
                         }
                     }
                     ImeEvent::DeleteSurrounding {
@@ -966,7 +991,9 @@ impl LivePreviewEditor {
                         && !text.is_empty()
                         && !text.chars().all(|c| c.is_control())
                     {
-                        doc.insert_text(&text);
+                        if !(extra.smart_pairing && handle_smart_pairing_text(doc, &text)) {
+                            doc.insert_text(&text);
+                        }
                     }
                 }
                 Event::Copy => {
@@ -981,10 +1008,33 @@ impl LivePreviewEditor {
                     }
                 }
                 Event::Paste(text) => {
-                    if !text.is_empty() {
-                        self.ime_preedit = None;
+                    self.ime_preedit = None;
+                    if text.is_empty() {
+                        try_paste_clipboard_image(doc, extra, None, &mut actions);
+                    } else if looks_like_image_filename(&text)
+                        && try_paste_clipboard_image_file_url(doc, extra, &mut actions)
+                    {
+                        // Finder copied an image file (`public.file-url`) alongside its filename.
+                    } else {
                         doc.insert_text(&text);
                     }
+                }
+                Event::PasteImage(image) => {
+                    self.ime_preedit = None;
+                    try_paste_clipboard_image(doc, extra, Some(image.as_ref()), &mut actions);
+                }
+                Event::Key {
+                    key: Key::V,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if self.ime_preedit.is_none()
+                    && modifiers.command
+                    && !modifiers.shift
+                    && !modifiers.alt
+                    && !has_nonempty_paste =>
+                {
+                    try_paste_clipboard_image(doc, extra, None, &mut actions);
                 }
                 Event::Key {
                     key,
@@ -1004,6 +1054,7 @@ impl LivePreviewEditor {
                         doc,
                         key,
                         modifiers,
+                        extra,
                         &mut actions,
                         cursor_moved_by_key,
                     );
@@ -1020,6 +1071,7 @@ impl LivePreviewEditor {
         doc: &mut Document,
         key: Key,
         mods: Modifiers,
+        extra: &EditorExtra<'_>,
         _actions: &mut Vec<EditorAction>,
         cursor_moved_by_key: &mut bool,
     ) {
@@ -1144,14 +1196,32 @@ impl LivePreviewEditor {
                 let line_start = doc.rope.line_to_byte(line);
                 let line_text = doc.rope.line(line).to_string();
                 let line_no_nl = line_text.strip_suffix('\n').unwrap_or(&line_text);
+                let cursor_rel = doc.cursor_byte.saturating_sub(line_start);
                 let at_line_end = doc.cursor_byte == line_start + line_no_nl.len();
+                let indent: String = line_no_nl
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .collect();
 
-                if at_line_end && line_no_nl.trim() == "$$" && !line_no_nl.is_empty() {
+                if extra.smart_pairing
+                    && try_split_display_math_enter(doc, line_start, line_no_nl, cursor_rel, &indent)
+                {
+                    // Handled splitting `$$|$$` into a valid display math block
+                } else if at_line_end && line_no_nl.trim() == "$$" && !line_no_nl.is_empty() {
                     doc.insert_text("\n\n$$");
                     let back = doc.cursor_byte.saturating_sub(3);
                     doc.set_cursor(back, false);
-                } else if let Some(continuation) =
-                    smart_list_or_quote_enter(line_no_nl, doc.cursor_byte - line_start)
+                } else if at_line_end
+                    && parse_quote_prefix(line_no_nl)
+                        .is_some_and(|q_len| line_no_nl[q_len..].trim() == "$$")
+                {
+                    let q_len = parse_quote_prefix(line_no_nl).unwrap();
+                    let q_prefix = &line_no_nl[..q_len];
+                    let insert = format!("\n{q_prefix}\n{q_prefix}$$");
+                    let mid = doc.cursor_byte + 1 + q_prefix.len();
+                    doc.insert_text(&insert);
+                    doc.set_cursor(mid, false);
+                } else if let Some(continuation) = smart_list_or_quote_enter(line_no_nl, cursor_rel)
                 {
                     match continuation {
                         EnterContinuation::ClearEmptyMarker => {
@@ -1164,22 +1234,20 @@ impl LivePreviewEditor {
                         }
                     }
                 } else {
-                    let indent: String = line_no_nl
-                        .chars()
-                        .take_while(|c| *c == ' ' || *c == '\t')
-                        .collect();
                     doc.insert_text(&format!("\n{indent}"));
                 }
             }
             Key::Tab => {
-                doc.insert_text("  ");
+                if !doc.indent_selection_or_line(shift) && !shift {
+                    doc.insert_text("  ");
+                }
             }
             Key::Backspace => {
                 if cmd {
                     doc.delete_to_line_start();
                 } else if alt {
                     doc.delete_word_backward();
-                } else {
+                } else if !(extra.smart_pairing && doc.delete_pair_at_cursor()) {
                     doc.delete_backward();
                 }
             }
@@ -1489,6 +1557,28 @@ impl LivePreviewEditor {
                                 self.callout_fold_overrides.insert(hash, !cur);
                                 self.cached_heights.clear();
                             }
+                            CardButtonAction::ToggleTaskItem { block_start } => {
+                                if doc.toggle_task_item(block_start) {
+                                    actions.push(EditorAction::CursorOrContentChanged);
+                                }
+                            }
+                            CardButtonAction::JumpFootnote { label, to_def } => {
+                                let found = if to_def {
+                                    doc.find_footnote_def_byte(&label)
+                                } else {
+                                    doc.find_footnote_ref_byte(&label)
+                                };
+                                if let Some(pos) = found {
+                                    self.jump_to_byte(doc, pos);
+                                    actions.push(EditorAction::CursorOrContentChanged);
+                                } else {
+                                    actions.push(EditorAction::Toast(if to_def {
+                                        format!("未找到脚注定义 [^{label}]:")
+                                    } else {
+                                        format!("未找到脚注引用 [^{label}]")
+                                    }));
+                                }
+                            }
                             CardButtonAction::SetEmbedPdfPage { block_start, page_0 } => {
                                 if let (Some(doc_path), Some(media)) =
                                     (extra.doc_path, extra.media.as_deref_mut())
@@ -1514,24 +1604,17 @@ impl LivePreviewEditor {
                     }
                 }
 
-                // Check Markdown links & WikiLinks first (hold Alt/Option to place caret inside for editing)
+                // Check Markdown links, WikiLinks, and footnote jumps first (hold Alt/Option to place caret inside for editing)
                 if !shift && !alt {
-                    for row in visual_rows {
+                    let mut hit_payload: Option<LinkPayload> = None;
+                    'search_links: for row in visual_rows {
                         match row {
                             VisualRow::Text { pieces, .. } => {
                                 for p in pieces {
-                                    if let RowPiece::LinkHit {
-                                        rect,
-                                        target,
-                                        is_wikilink,
-                                    } = p
-                                    {
+                                    if let RowPiece::LinkHit { rect, payload } = p {
                                         if rect.contains(pos) {
-                                            actions.push(EditorAction::OpenLink {
-                                                target: target.clone(),
-                                                is_wikilink: *is_wikilink,
-                                            });
-                                            return;
+                                            hit_payload = Some(payload.clone());
+                                            break 'search_links;
                                         }
                                     }
                                 }
@@ -1539,15 +1622,43 @@ impl LivePreviewEditor {
                             VisualRow::MathBlockCard { link_hits, .. } => {
                                 for hit in link_hits {
                                     if hit.rect.contains(pos) {
-                                        actions.push(EditorAction::OpenLink {
-                                            target: hit.target.clone(),
-                                            is_wikilink: hit.is_wikilink,
-                                        });
-                                        return;
+                                        hit_payload = Some(hit.payload.clone());
+                                        break 'search_links;
                                     }
                                 }
                             }
                         }
+                    }
+                    if let Some(payload) = hit_payload {
+                        match payload {
+                            LinkPayload::Url {
+                                target,
+                                is_wikilink,
+                            } => {
+                                actions.push(EditorAction::OpenLink {
+                                    target,
+                                    is_wikilink,
+                                });
+                            }
+                            LinkPayload::Footnote { label, to_def } => {
+                                let found = if to_def {
+                                    doc.find_footnote_def_byte(&label)
+                                } else {
+                                    doc.find_footnote_ref_byte(&label)
+                                };
+                                if let Some(target_byte) = found {
+                                    self.jump_to_byte(doc, target_byte);
+                                    actions.push(EditorAction::CursorOrContentChanged);
+                                } else {
+                                    actions.push(EditorAction::Toast(if to_def {
+                                        format!("未找到脚注定义 [^{label}]:")
+                                    } else {
+                                        format!("未找到脚注引用 [^{label}]")
+                                    }));
+                                }
+                            }
+                        }
+                        return;
                     }
                 }
 
@@ -1607,6 +1718,10 @@ impl LivePreviewEditor {
         cursor_rect_out: &mut Option<Rect>,
         hover_pointer: &mut bool,
     ) -> f32 {
+        let link_check = LinkCheck {
+            valid_links: extra.valid_links,
+            doc_dir: extra.doc_path.and_then(|p| p.parent()),
+        };
         match &block.kind {
             BlockKind::Empty => {
                 let h = (font_size * 0.95).max(16.0);
@@ -1654,6 +1769,98 @@ impl LivePreviewEditor {
                     link_hits: Vec::new(),
                 });
                 h
+            }
+            BlockKind::Frontmatter { entries, closed } => {
+                if live_preview && !block_active && *closed {
+                    let card_top = screen_y + 4.0;
+                    let pad_x = 14.0;
+                    let pad_y = 8.0;
+                    let header_h = 24.0;
+                    let row_h = (font_size * 1.40 + 4.0).max(20.0);
+                    let rows_h = (entries.len().max(1) as f32) * row_h;
+                    let card_h = header_h + rows_h + pad_y;
+                    let rect = Rect::from_min_size(
+                        Pos2::new(col_left, card_top),
+                        Vec2::new(col_width, card_h),
+                    );
+                    painter.rect_filled(rect, CornerRadius::same(8), palette.bg_quote);
+                    painter.rect_stroke(
+                        rect,
+                        CornerRadius::same(8),
+                        Stroke::new(1.0, palette.border_subtle),
+                        StrokeKind::Inside,
+                    );
+                    painter.text(
+                        Pos2::new(col_left + pad_x, card_top + 13.0),
+                        Align2::LEFT_CENTER,
+                        "属性",
+                        editor_fonts.bold((font_size * 0.78).max(10.5)),
+                        palette.text_muted,
+                    );
+                    painter.line_segment(
+                        [
+                            Pos2::new(col_left + pad_x, card_top + header_h),
+                            Pos2::new(col_left + col_width - pad_x, card_top + header_h),
+                        ],
+                        Stroke::new(1.0, palette.border_subtle),
+                    );
+                    let key_w = (col_width * 0.28).clamp(80.0, 180.0);
+                    let mut ry = card_top + header_h + 4.0;
+                    if entries.is_empty() {
+                        painter.text(
+                            Pos2::new(col_left + pad_x, ry + row_h * 0.5),
+                            Align2::LEFT_CENTER,
+                            "(空 Frontmatter)",
+                            editor_fonts.regular((font_size * 0.86).max(11.0)),
+                            palette.text_muted,
+                        );
+                    } else {
+                        for (k, v) in entries {
+                            let val_clip = Rect::from_min_max(
+                                Pos2::new(col_left + pad_x + key_w, ry),
+                                Pos2::new(col_left + col_width - pad_x, ry + row_h),
+                            );
+                            painter.text(
+                                Pos2::new(col_left + pad_x, ry + row_h * 0.5),
+                                Align2::LEFT_CENTER,
+                                k,
+                                editor_fonts.regular((font_size * 0.86).max(11.0)),
+                                palette.text_muted,
+                            );
+                            painter.with_clip_rect(val_clip).text(
+                                Pos2::new(col_left + pad_x + key_w, ry + row_h * 0.5),
+                                Align2::LEFT_CENTER,
+                                v,
+                                editor_fonts.regular((font_size * 0.88).max(11.5)),
+                                palette.text_secondary,
+                            );
+                            ry += row_h;
+                        }
+                    }
+                    visual_rows.push(VisualRow::MathBlockCard {
+                        rect,
+                        block_byte_start: block.byte_start,
+                        block_byte_end: block.byte_end,
+                        inner_cursor_byte: block.byte_start,
+                        link_hits: Vec::new(),
+                    });
+                    card_h + 12.0
+                } else {
+                    self.paint_source_frontmatter(
+                        ui,
+                        painter,
+                        doc,
+                        block,
+                        col_left,
+                        screen_y,
+                        col_width,
+                        font_size,
+                        selection,
+                        palette,
+                        visual_rows,
+                        cursor_rect_out,
+                    )
+                }
             }
             BlockKind::MathBlock { tex, closed } => {
                 if live_preview && !block_active && *closed {
@@ -1752,6 +1959,7 @@ impl LivePreviewEditor {
                         macros,
                         palette,
                         dpr,
+                        link_check,
                         visual_rows,
                         card_buttons,
                         hover_pointer,
@@ -1823,6 +2031,7 @@ impl LivePreviewEditor {
                         macros,
                         palette,
                         dpr,
+                        link_check,
                         visual_rows,
                         cursor_rect_out,
                     ) + 6.0
@@ -1850,6 +2059,7 @@ impl LivePreviewEditor {
                         macros,
                         palette,
                         dpr,
+                        link_check,
                         visual_rows,
                         hover_pointer,
                     )
@@ -1873,6 +2083,7 @@ impl LivePreviewEditor {
                         macros,
                         palette,
                         dpr,
+                        link_check,
                         visual_rows,
                         cursor_rect_out,
                     )
@@ -1962,6 +2173,7 @@ impl LivePreviewEditor {
                     macros,
                     palette,
                     dpr,
+                    link_check,
                     visual_rows,
                     cursor_rect_out,
                 );
@@ -2001,6 +2213,7 @@ impl LivePreviewEditor {
                     macros,
                     palette,
                     dpr,
+                    link_check,
                     visual_rows,
                     cursor_rect_out,
                 );
@@ -2019,16 +2232,88 @@ impl LivePreviewEditor {
                 painter.rect_filled(bar_rect, CornerRadius::same(2), palette.quote_bar);
                 h + pad_y * 2.0 + 6.0
             }
+            BlockKind::FootnoteDef { label, marker_len } => {
+                let fn_font = (font_size * 0.90).max(11.5);
+                let tag = format!("[{label}]");
+                let marker_pad = if live_preview && !block_active {
+                    let badge_y = screen_y + 2.0 + fn_font * 0.72;
+                    let galley = ui.fonts_mut(|f| {
+                        f.layout_no_wrap(tag.clone(), editor_fonts.bold(fn_font * 0.92), palette.accent)
+                    });
+                    let bw = galley.size().x.max(20.0);
+                    let bh = galley.size().y.max(16.0);
+                    let brect = Rect::from_min_size(
+                        Pos2::new(col_left, badge_y - bh * 0.5),
+                        Vec2::new(bw + 4.0, bh),
+                    );
+                    painter.galley(Pos2::new(brect.left() + 2.0, brect.top()), galley, palette.accent);
+                    card_buttons.push(CardButtonHit {
+                        rect: brect.expand(2.0),
+                        action: CardButtonAction::JumpFootnote {
+                            label: label.clone(),
+                            to_def: false,
+                        },
+                    });
+                    bw + 12.0
+                } else {
+                    0.0
+                };
+                let prefix_hide = if live_preview && !block_active {
+                    *marker_len
+                } else {
+                    0
+                };
+                let h = self.paint_inline_block(
+                    ui,
+                    painter,
+                    doc,
+                    block,
+                    col_left + marker_pad,
+                    screen_y + 2.0,
+                    (col_width - marker_pad).max(120.0),
+                    fn_font,
+                    editor_fonts,
+                    false,
+                    palette.text_secondary,
+                    live_preview,
+                    block_active,
+                    prefix_hide,
+                    selection,
+                    math_renderer,
+                    macros,
+                    palette,
+                    dpr,
+                    link_check,
+                    visual_rows,
+                    cursor_rect_out,
+                );
+                h + 6.0
+            }
             BlockKind::ListItem {
                 indent,
                 marker_len,
                 ordered,
+                task,
             } => {
                 let extra_indent = (*indent as f32) * 11.0;
                 let marker_pad = if live_preview && !block_active {
                     let bullet_x = col_left + extra_indent + 8.0;
                     let bullet_y = screen_y + 3.0 + font_size * 0.65;
-                    if *ordered {
+                    if let Some(checked) = task {
+                        let sz = (font_size * 0.90).clamp(13.0, 17.0);
+                        let brect = Rect::from_center_size(
+                            Pos2::new(col_left + extra_indent + sz * 0.5 + 1.0, bullet_y),
+                            Vec2::splat(sz),
+                        );
+                        paint_task_checkbox(painter, brect, *checked, palette.accent, palette.text_muted);
+                        card_buttons.push(CardButtonHit {
+                            rect: brect.expand(4.0),
+                            action: CardButtonAction::ToggleTaskItem {
+                                block_start: block.byte_start,
+                            },
+                        });
+                        sz + 10.0
+                    } else if *ordered {
                         let line_raw = doc.slice_string(block.byte_start, block.byte_end);
                         let m = &line_raw[*indent..(*indent + *marker_len).min(line_raw.len())];
                         painter.text(
@@ -2055,6 +2340,11 @@ impl LivePreviewEditor {
                 } else {
                     0
                 };
+                let base_color = if live_preview && !block_active && *task == Some(true) {
+                    palette.text_muted
+                } else {
+                    palette.text_primary
+                };
                 let h = self.paint_inline_block(
                     ui,
                     painter,
@@ -2066,7 +2356,7 @@ impl LivePreviewEditor {
                     font_size,
                     editor_fonts,
                     false,
-                    palette.text_primary,
+                    base_color,
                     live_preview,
                     block_active,
                     prefix_hide,
@@ -2075,6 +2365,7 @@ impl LivePreviewEditor {
                     macros,
                     palette,
                     dpr,
+                    link_check,
                     visual_rows,
                     cursor_rect_out,
                 );
@@ -2107,6 +2398,7 @@ impl LivePreviewEditor {
                     macros,
                     palette,
                     dpr,
+                    link_check,
                     visual_rows,
                     cursor_rect_out,
                 );
@@ -2548,6 +2840,7 @@ impl LivePreviewEditor {
         macros: &MacroRegistry,
         palette: &ThemePalette,
         dpr: f32,
+        link_check: LinkCheck<'_>,
         visual_rows: &mut Vec<VisualRow>,
         card_buttons: &mut Vec<CardButtonHit>,
         hover_pointer: &mut bool,
@@ -2602,6 +2895,7 @@ impl LivePreviewEditor {
                             None,
                             0,
                             None,
+                            link_check,
                         );
                         job.wrap.max_width = inner_w;
                         let galley = ui.fonts_mut(|f| f.layout_job(job));
@@ -2622,6 +2916,7 @@ impl LivePreviewEditor {
                                 math_renderer,
                                 macros,
                                 dpr,
+                                link_check,
                                 &mut link_hits,
                             );
                         } else {
@@ -2641,10 +2936,17 @@ impl LivePreviewEditor {
                             cur_y += h + 3.0;
                         }
                     }
-                    CalloutBodyItem::ListItem { ordered, marker, text } => {
+                    CalloutBodyItem::ListItem { ordered, marker, text, task } => {
                         let tx = col_left + inner_pad_x + 18.0;
                         let mw = (inner_w - 18.0).max(80.0);
-                        if ordered {
+                        if let Some(checked) = task {
+                            let sz = (font_size * 0.84).clamp(12.0, 15.0);
+                            let brect = Rect::from_center_size(
+                                Pos2::new(col_left + inner_pad_x + sz * 0.5 + 1.0, cur_y + font_size * 0.62),
+                                Vec2::splat(sz),
+                            );
+                            paint_task_checkbox(painter, brect, checked, style.accent, palette.text_muted);
+                        } else if ordered {
                             painter.text(
                                 Pos2::new(col_left + inner_pad_x + 2.0, cur_y + font_size * 0.62),
                                 Align2::LEFT_CENTER,
@@ -2659,6 +2961,11 @@ impl LivePreviewEditor {
                                 style.accent,
                             );
                         }
+                        let item_color = if task == Some(true) {
+                            palette.text_muted
+                        } else {
+                            palette.text_primary
+                        };
                         let spans = parse_inlines(&text, 0);
                         if spans.iter().any(|s| matches!(s.kind, InlineSpanKind::Math { .. })) {
                             cur_y += paint_callout_math_paragraph(
@@ -2675,6 +2982,7 @@ impl LivePreviewEditor {
                                 math_renderer,
                                 macros,
                                 dpr,
+                                link_check,
                                 &mut link_hits,
                             );
                         } else {
@@ -2685,7 +2993,7 @@ impl LivePreviewEditor {
                                 font_size * 0.96,
                                 editor_fonts,
                                 false,
-                                palette.text_primary,
+                                item_color,
                                 palette,
                                 0,
                                 usize::MAX,
@@ -2693,6 +3001,7 @@ impl LivePreviewEditor {
                                 None,
                                 0,
                                 None,
+                                link_check,
                             );
                             job.wrap.max_width = mw;
                             let galley = ui.fonts_mut(|f| f.layout_job(job));
@@ -2709,7 +3018,7 @@ impl LivePreviewEditor {
                                 &mut link_hits,
                             );
                             let h = galley.size().y.max(font_size * 1.45);
-                            painter.galley(tpos, galley, palette.text_primary);
+                            painter.galley(tpos, galley, item_color);
                             cur_y += h + 3.0;
                         }
                     }
@@ -2978,6 +3287,107 @@ impl LivePreviewEditor {
             CornerRadius::same(2),
             style.accent,
         );
+        card_h + 10.0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_source_frontmatter(
+        &self,
+        ui: &Ui,
+        painter: &Painter,
+        doc: &Document,
+        block: &Block,
+        col_left: f32,
+        screen_y: f32,
+        col_width: f32,
+        font_size: f32,
+        selection: Option<(usize, usize)>,
+        palette: &ThemePalette,
+        visual_rows: &mut Vec<VisualRow>,
+        cursor_rect_out: &mut Option<Rect>,
+    ) -> f32 {
+        let pad_x = 14.0;
+        let pad_y = 8.0;
+        let inner_w = (col_width - pad_x * 2.0).max(80.0);
+        let mono_sz = (font_size * 0.90).max(11.5);
+        let line_h = (mono_sz * 1.56).max(19.0);
+        let bg_slot = painter.add(egui::Shape::Noop);
+        let card_top = screen_y + 3.0;
+        let mut cur_y = card_top + pad_y;
+
+        for li in block.start_line..block.end_line {
+            let ls = doc.rope.line_to_byte(li);
+            let raw = doc.rope.line(li).to_string();
+            let text = raw.strip_suffix('\n').unwrap_or(&raw);
+            let le = ls + text.len();
+            let (display_text, preedit_rel, preedit_len) =
+                self.inject_preedit(text, ls, le, doc.cursor_byte);
+
+            let t_trim = text.trim();
+            let base_col = if t_trim == "---" || t_trim == "..." {
+                palette.text_muted
+            } else {
+                palette.text_secondary
+            };
+            let mut job = LayoutJob::default();
+            job.wrap.max_width = inner_w;
+            append_text_with_preedit(
+                &mut job,
+                &display_text,
+                FontId::monospace(mono_sz),
+                base_col,
+                palette,
+                preedit_rel,
+                preedit_len,
+                self.ime_preedit.as_ref().and_then(|p| p.active_range_chars.clone()),
+            );
+            let galley = ui.fonts_mut(|f| f.layout_job(job));
+            let rh = galley.size().y.max(line_h);
+            let tpos = Pos2::new(col_left + pad_x, cur_y);
+            let row_rect = Rect::from_min_size(tpos, Vec2::new(inner_w, rh));
+            if let Some((ss, se)) = selection {
+                paint_selection_in_galley(
+                    painter,
+                    &galley,
+                    tpos,
+                    ls,
+                    le,
+                    ss,
+                    se,
+                    preedit_rel,
+                    preedit_len,
+                    None,
+                    palette.bg_selection,
+                );
+            }
+            painter.galley(tpos, Arc::clone(&galley), base_col);
+            if doc.cursor_byte >= ls && doc.cursor_byte <= le {
+                let rel = doc.cursor_byte - ls + preedit_len;
+                let ci = display_text[..rel.min(display_text.len())].chars().count();
+                *cursor_rect_out = Some(caret_rect_in_galley(&galley, tpos, ci, mono_sz * 1.25));
+            }
+            visual_rows.push(VisualRow::Text {
+                rect: row_rect,
+                byte_start: ls,
+                byte_end: le,
+                pieces: vec![RowPiece::TextRun {
+                    rect: row_rect,
+                    byte_start: ls,
+                    byte_end: le,
+                    galley,
+                    preedit_rel_byte: preedit_rel,
+                    preedit_len,
+                    raw_text_len: text.len(),
+                    collapsed_map: None,
+                }],
+            });
+            cur_y += rh;
+        }
+
+        let card_h = (cur_y - card_top + pad_y).max(36.0);
+        let card_rect = Rect::from_min_size(Pos2::new(col_left, card_top), Vec2::new(col_width, card_h));
+        painter.set(bg_slot, egui::Shape::rect_filled(card_rect, CornerRadius::same(8), palette.bg_quote));
+        painter.rect_stroke(card_rect, CornerRadius::same(8), Stroke::new(1.0, palette.border_subtle), StrokeKind::Inside);
         card_h + 10.0
     }
 
@@ -3554,6 +3964,7 @@ impl LivePreviewEditor {
         macros: &MacroRegistry,
         palette: &ThemePalette,
         dpr: f32,
+        link_check: LinkCheck<'_>,
         visual_rows: &mut Vec<VisualRow>,
         hover_pointer: &mut bool,
     ) -> f32 {
@@ -3574,6 +3985,7 @@ impl LivePreviewEditor {
             macros,
             palette,
             dpr,
+            link_check,
             true,
             hover_pointer,
             Some(&mut table_link_hits),
@@ -3613,6 +4025,7 @@ impl LivePreviewEditor {
         macros: &MacroRegistry,
         palette: &ThemePalette,
         dpr: f32,
+        link_check: LinkCheck<'_>,
         visual_rows: &mut Vec<VisualRow>,
         cursor_rect_out: &mut Option<Rect>,
     ) -> f32 {
@@ -3712,6 +4125,7 @@ impl LivePreviewEditor {
                 macros,
                 palette,
                 dpr,
+                link_check,
                 false,
                 &mut dummy_hover,
                 None,
@@ -3746,6 +4160,7 @@ impl LivePreviewEditor {
         macros: &MacroRegistry,
         palette: &ThemePalette,
         dpr: f32,
+        link_check: LinkCheck<'_>,
         visual_rows: &mut Vec<VisualRow>,
         cursor_rect_out: &mut Option<Rect>,
     ) -> f32 {
@@ -3868,6 +4283,7 @@ impl LivePreviewEditor {
                 self.ime_preedit
                     .as_ref()
                     .and_then(|p| p.active_range_chars.clone()),
+                link_check,
             );
             job.wrap.max_width = max_width;
 
@@ -3944,8 +4360,7 @@ impl LivePreviewEditor {
                 for hit in link_hits {
                     pieces.push(RowPiece::LinkHit {
                         rect: hit.rect,
-                        target: hit.target,
-                        is_wikilink: hit.is_wikilink,
+                        payload: hit.payload,
                     });
                 }
             }
@@ -3971,14 +4386,19 @@ impl LivePreviewEditor {
         enum FlowStyle {
             Plain,
             Dim,
+            CommentDim,
             Bold,
             Italic,
             BoldItalic,
             Code,
             Strike,
+            Highlight,
+            Footnote {
+                payload: Option<LinkPayload>,
+            },
             Link {
-                target: Option<String>,
-                is_wikilink: bool,
+                payload: Option<LinkPayload>,
+                broken: bool,
             },
             MathSource,
         }
@@ -4043,7 +4463,7 @@ impl LivePreviewEditor {
                     if active_span {
                         push_tokenized(&mut segs, span.start, span.end, FlowStyle::MathSource);
                     } else {
-                        let inner_tex = &line_text[*inner_start..*inner_end];
+                        let inner_tex = line_text[*inner_start..*inner_end].trim();
                         match math_renderer.get_or_render(
                             ui.ctx(),
                             inner_tex,
@@ -4146,11 +4566,65 @@ impl LivePreviewEditor {
                         push_tokenized(&mut segs, *inner_end, span.end, FlowStyle::Dim);
                     }
                 }
+                InlineSpanKind::Highlight {
+                    inner_start,
+                    inner_end,
+                } => {
+                    if active_span {
+                        push_tokenized(&mut segs, span.start, *inner_start, FlowStyle::Dim);
+                    }
+                    push_tokenized(&mut segs, *inner_start, *inner_end, FlowStyle::Highlight);
+                    if active_span {
+                        push_tokenized(&mut segs, *inner_end, span.end, FlowStyle::Dim);
+                    }
+                }
+                InlineSpanKind::Comment { .. } => {
+                    if active_span {
+                        push_tokenized(&mut segs, span.start, span.end, FlowStyle::CommentDim);
+                    }
+                }
+                InlineSpanKind::FootnoteRef {
+                    label,
+                    inner_start,
+                    inner_end,
+                } => {
+                    if active_span {
+                        push_tokenized(&mut segs, span.start, span.end, FlowStyle::Dim);
+                    } else {
+                        let payload = Some(LinkPayload::Footnote {
+                            label: label.clone(),
+                            to_def: true,
+                        });
+                        push_tokenized(
+                            &mut segs,
+                            span.start,
+                            span.start + 1,
+                            FlowStyle::Footnote {
+                                payload: payload.clone(),
+                            },
+                        );
+                        push_tokenized(
+                            &mut segs,
+                            *inner_start,
+                            *inner_end,
+                            FlowStyle::Footnote {
+                                payload: payload.clone(),
+                            },
+                        );
+                        push_tokenized(
+                            &mut segs,
+                            span.end - 1,
+                            span.end,
+                            FlowStyle::Footnote { payload },
+                        );
+                    }
+                }
                 InlineSpanKind::Link {
                     label_start,
                     label_end,
                     url,
                 } => {
+                    let broken = !link_check.is_valid(url);
                     if active_span {
                         push_tokenized(&mut segs, span.start, *label_start, FlowStyle::Dim);
                     }
@@ -4159,8 +4633,11 @@ impl LivePreviewEditor {
                         *label_start,
                         *label_end,
                         FlowStyle::Link {
-                            target: (!active_span).then(|| url.clone()),
-                            is_wikilink: false,
+                            payload: (!active_span).then(|| LinkPayload::Url {
+                                target: url.clone(),
+                                is_wikilink: false,
+                            }),
+                            broken,
                         },
                     );
                     if active_span {
@@ -4172,6 +4649,7 @@ impl LivePreviewEditor {
                     display_start,
                     display_end,
                 } => {
+                    let broken = !link_check.is_valid(target);
                     if active_span {
                         push_tokenized(&mut segs, span.start, *display_start, FlowStyle::Dim);
                     }
@@ -4180,8 +4658,11 @@ impl LivePreviewEditor {
                         *display_start,
                         *display_end,
                         FlowStyle::Link {
-                            target: (!active_span).then(|| target.clone()),
-                            is_wikilink: true,
+                            payload: (!active_span).then(|| LinkPayload::Url {
+                                target: target.clone(),
+                                is_wikilink: true,
+                            }),
+                            broken,
                         },
                     );
                     if active_span {
@@ -4195,6 +4676,7 @@ impl LivePreviewEditor {
                     is_wiki,
                     ..
                 } => {
+                    let broken = !link_check.is_valid(target);
                     if active_span {
                         push_tokenized(&mut segs, span.start, span.end, FlowStyle::Dim);
                     } else {
@@ -4208,8 +4690,11 @@ impl LivePreviewEditor {
                             s,
                             e,
                             FlowStyle::Link {
-                                target: Some(target.clone()),
-                                is_wikilink: *is_wiki,
+                                payload: Some(LinkPayload::Url {
+                                    target: target.clone(),
+                                    is_wikilink: *is_wiki,
+                                }),
+                                broken,
                             },
                         );
                     }
@@ -4245,7 +4730,7 @@ impl LivePreviewEditor {
                 preedit_len: usize,
                 raw_len: usize,
                 is_math_source: bool,
-                link_target: Option<(String, bool)>,
+                link_payload: Option<LinkPayload>,
             },
             Img {
                 tex_id: TextureId,
@@ -4281,7 +4766,7 @@ impl LivePreviewEditor {
                         preedit_len,
                         raw_len,
                         is_math_source,
-                        link_target,
+                        link_payload,
                     } => {
                         let top_y = baseline_y - text_baseline_from_top;
                         let pos = Pos2::new(item.piece_x, top_y);
@@ -4324,12 +4809,8 @@ impl LivePreviewEditor {
                                 Vec2::new(2.0, font_size * 1.25),
                             ));
                         }
-                        if let Some((target, is_wikilink)) = link_target {
-                            pieces.push(RowPiece::LinkHit {
-                                rect,
-                                target,
-                                is_wikilink,
-                            });
+                        if let Some(payload) = link_payload {
+                            pieces.push(RowPiece::LinkHit { rect, payload });
                         }
                         pieces.push(RowPiece::TextRun {
                             rect,
@@ -4433,11 +4914,9 @@ impl LivePreviewEditor {
                         doc.cursor_byte,
                     );
                     let is_math_source = matches!(style, FlowStyle::MathSource);
-                    let link_target = match &style {
-                        FlowStyle::Link {
-                            target: Some(t),
-                            is_wikilink,
-                        } => Some((t.clone(), *is_wikilink)),
+                    let link_payload = match &style {
+                        FlowStyle::Link { payload: Some(p), .. }
+                        | FlowStyle::Footnote { payload: Some(p) } => Some(p.clone()),
                         _ => None,
                     };
                     let job = match style {
@@ -4555,17 +5034,53 @@ impl LivePreviewEditor {
                             );
                             j
                         }
-                        FlowStyle::Link { .. } => {
+                        FlowStyle::CommentDim => {
+                            let mut j = LayoutJob::default();
+                            j.append(
+                                &display_text,
+                                0.0,
+                                TextFormat {
+                                    font_id: editor_fonts.regular(font_size * 0.92),
+                                    color: palette.text_muted.gamma_multiply(0.65),
+                                    italics: true,
+                                    ..Default::default()
+                                },
+                            );
+                            j
+                        }
+                        FlowStyle::Highlight => {
                             let mut j = LayoutJob::default();
                             j.append(
                                 &display_text,
                                 0.0,
                                 TextFormat {
                                     font_id: base_font.clone(),
-                                    color: palette.link,
-                                    underline: Stroke::new(1.0, palette.link.gamma_multiply(0.55)),
+                                    color: base_color,
+                                    background: highlight_bg(palette),
                                     ..Default::default()
                                 },
+                            );
+                            j
+                        }
+                        FlowStyle::Footnote { .. } => {
+                            let mut j = LayoutJob::default();
+                            j.append(
+                                &display_text,
+                                0.0,
+                                TextFormat {
+                                    font_id: editor_fonts.bold((font_size * 0.78).max(10.0)),
+                                    color: palette.accent,
+                                    ..Default::default()
+                                },
+                            );
+                            j
+                        }
+                        FlowStyle::Link { broken, .. } => {
+                            let mut j = LayoutJob::default();
+                            j.append(
+                                &display_text,
+                                0.0,
+                                link_text_format(base_font.clone(), palette, broken),
                             );
                             j
                         }
@@ -4603,7 +5118,7 @@ impl LivePreviewEditor {
                             preedit_len,
                             raw_len: seg_text.len(),
                             is_math_source,
-                            link_target,
+                            link_payload,
                         },
                     });
                     x += w;
@@ -4737,6 +5252,7 @@ impl LivePreviewEditor {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum EnterContinuation {
     ClearEmptyMarker,
     Insert(String),
@@ -4749,6 +5265,32 @@ fn smart_list_or_quote_enter(line_no_nl: &str, cursor_rel: usize) -> Option<Ente
         .count();
     let indent = &line_no_nl[..indent_len];
     let rest = &line_no_nl[indent_len..];
+
+    // Task list: "- [ ] ", "- [x] ", "- [X] " (and *, +)
+    let rbytes = rest.as_bytes();
+    if rbytes.len() >= 5
+        && matches!(rbytes[0], b'-' | b'*' | b'+')
+        && rbytes[1] == b' '
+        && rbytes[2] == b'['
+        && matches!(rbytes[3], b' ' | b'x' | b'X')
+        && rbytes[4] == b']'
+        && (rbytes.len() == 5 || rbytes[5] == b' ')
+    {
+        let marker_len = if rbytes.len() >= 6 && rbytes[5] == b' ' {
+            6
+        } else {
+            5
+        };
+        let bullet = &rest[..1];
+        if rest[marker_len..].trim().is_empty() && cursor_rel >= indent_len {
+            if rest.len() == marker_len || cursor_rel == line_no_nl.len() {
+                return Some(EnterContinuation::ClearEmptyMarker);
+            }
+        }
+        if cursor_rel >= indent_len + marker_len {
+            return Some(EnterContinuation::Insert(format!("\n{indent}{bullet} [ ] ")));
+        }
+    }
 
     // Bullet list: "- ", "* ", "+ "
     if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
@@ -4792,6 +5334,467 @@ fn smart_list_or_quote_enter(line_no_nl: &str, cursor_rel: usize) -> Option<Ente
     }
 
     None
+}
+
+#[derive(Clone, Copy)]
+struct LinkCheck<'a> {
+    valid_links: Option<&'a ValidLinkSet>,
+    doc_dir: Option<&'a Path>,
+}
+
+impl LinkCheck<'_> {
+    fn is_valid(&self, target: &str) -> bool {
+        match self.valid_links {
+            Some(set) => set.is_valid(target, self.doc_dir),
+            None => true,
+        }
+    }
+}
+
+fn highlight_bg(palette: &ThemePalette) -> Color32 {
+    if palette.id.is_dark() {
+        Color32::from_rgba_unmultiplied(235, 195, 65, 76)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 224, 92, 118)
+    }
+}
+
+fn link_text_format(font_id: FontId, palette: &ThemePalette, broken: bool) -> TextFormat {
+    if broken {
+        let c = palette.text_muted.gamma_multiply(0.66);
+        TextFormat {
+            font_id,
+            color: c,
+            underline: Stroke::new(0.9, palette.text_muted.gamma_multiply(0.38)),
+            ..Default::default()
+        }
+    } else {
+        TextFormat {
+            font_id,
+            color: palette.link,
+            underline: Stroke::new(1.0, palette.link.gamma_multiply(0.55)),
+            ..Default::default()
+        }
+    }
+}
+
+fn paint_task_checkbox(
+    painter: &Painter,
+    rect: Rect,
+    checked: bool,
+    accent: Color32,
+    border_muted: Color32,
+) {
+    let radius = CornerRadius::same(3);
+    if checked {
+        painter.rect_filled(rect, radius, accent);
+        let p0 = Pos2::new(rect.left() + rect.width() * 0.22, rect.top() + rect.height() * 0.52);
+        let p1 = Pos2::new(rect.left() + rect.width() * 0.44, rect.top() + rect.height() * 0.74);
+        let p2 = Pos2::new(rect.left() + rect.width() * 0.80, rect.top() + rect.height() * 0.28);
+        painter.line_segment([p0, p1], Stroke::new(1.6, Color32::WHITE));
+        painter.line_segment([p1, p2], Stroke::new(1.6, Color32::WHITE));
+    } else {
+        painter.rect_stroke(rect, radius, Stroke::new(1.2, border_muted), StrokeKind::Inside);
+    }
+}
+
+fn is_escaped_at_byte(doc: &Document, byte_pos: usize) -> bool {
+    let mut b = byte_pos.min(doc.len_bytes());
+    let mut count = 0usize;
+    while b > 0 {
+        let prev_b = doc.prev_char_pos(b);
+        if doc.rope.byte_slice(prev_b..b).to_string() == "\\" {
+            count += 1;
+            b = prev_b;
+        } else {
+            break;
+        }
+    }
+    count % 2 == 1
+}
+
+fn is_escaped_before_cursor(doc: &Document) -> bool {
+    is_escaped_at_byte(doc, doc.cursor_byte)
+}
+
+fn prev_char_before_byte(doc: &Document, byte_pos: usize) -> Option<char> {
+    let b = byte_pos.min(doc.len_bytes());
+    if b == 0 {
+        return None;
+    }
+    let ch_idx = doc.rope.byte_to_char(b);
+    if ch_idx == 0 {
+        None
+    } else {
+        Some(doc.rope.char(ch_idx - 1))
+    }
+}
+
+fn next_char_after_byte(doc: &Document, byte_pos: usize) -> Option<char> {
+    let b = byte_pos.min(doc.len_bytes());
+    if b >= doc.len_bytes() {
+        return None;
+    }
+    let ch_idx = doc.rope.byte_to_char(b);
+    Some(doc.rope.char(ch_idx))
+}
+
+/// Only upgrade `$|$` -> `$$|$$` when the surrounding `$` characters are a standalone
+/// empty pair — not when already inside `$$|$$`, overtyping the closing half of `$$...$$`,
+/// or sitting between two adjacent inline formulas like `$a$|$b$`.
+fn should_upgrade_dollar_pair(doc: &Document) -> bool {
+    let cur = doc.cursor_byte;
+    let prev_b = doc.prev_char_pos(cur);
+    let next_b = doc.next_char_pos(cur);
+    if prev_char_before_byte(doc, prev_b) == Some('$')
+        || next_char_after_byte(doc, next_b) == Some('$')
+    {
+        return false;
+    }
+    if is_escaped_at_byte(doc, prev_b) {
+        return false;
+    }
+
+    let bi = doc.block_index_at_byte(cur);
+    let Some(block) = doc.blocks.get(bi) else {
+        return true;
+    };
+    if matches!(block.kind, BlockKind::MathBlock { .. }) {
+        let cur_line = doc.rope.byte_to_line(cur);
+        if cur_line > block.start_line {
+            return false;
+        }
+        let line_start = doc.rope.line_to_byte(cur_line);
+        let before_prev = doc.slice_string(line_start, prev_b);
+        return before_prev.trim().is_empty();
+    }
+
+    let rel = cur.saturating_sub(block.byte_start);
+    !block.inlines.iter().any(|sp| {
+        matches!(
+            sp.kind,
+            InlineSpanKind::Math { inner_start, .. }
+                if rel == sp.end || (inner_start == sp.start + 2 && rel + 1 == sp.end)
+        )
+    })
+}
+
+fn try_split_display_math_enter(
+    doc: &mut Document,
+    line_start: usize,
+    line_no_nl: &str,
+    cursor_rel: usize,
+    indent: &str,
+) -> bool {
+    if doc.selection_range().is_some() {
+        return false;
+    }
+    let cur_clamped = cursor_rel.min(line_no_nl.len());
+    if !line_no_nl.is_char_boundary(cur_clamped) {
+        return false;
+    }
+    let before_cur = &line_no_nl[..cur_clamped];
+    let after_cur = &line_no_nl[cur_clamped..];
+    if !before_cur.ends_with("$$") || !after_cur.starts_with("$$") {
+        return false;
+    }
+
+    let before_open = &before_cur[..before_cur.len() - 2];
+    let after_close = &after_cur[2..];
+    let close_end = line_start + cur_clamped + 2;
+    let line_end = close_end + after_close.len();
+
+    if before_open.trim().is_empty() && after_close.trim().is_empty() {
+        let insert = format!("\n{indent}\n{indent}");
+        let mid = doc.cursor_byte + 1 + indent.len();
+        doc.insert_text(&insert);
+        doc.set_cursor(mid, false);
+        return true;
+    }
+
+    let (rep_start, leading_nl, block_prefix, tail_prefix) = if before_open.trim().is_empty() {
+        (
+            line_start + before_open.len(),
+            false,
+            indent.to_string(),
+            indent.to_string(),
+        )
+    } else if let Some(q_len) = parse_quote_prefix(before_open) {
+        let q_prefix = &before_open[..q_len];
+        if before_open[q_len..].trim().is_empty() {
+            (
+                line_start + q_len,
+                false,
+                q_prefix.to_string(),
+                q_prefix.to_string(),
+            )
+        } else {
+            let trimmed = before_open.trim_end_matches([' ', '\t']);
+            (
+                line_start + trimmed.len(),
+                true,
+                q_prefix.to_string(),
+                q_prefix.to_string(),
+            )
+        }
+    } else if let Some((li_indent, li_marker_len, _, _)) = parse_list_prefix(before_open) {
+        let body_indent = format!("{indent}  ");
+        if before_open[li_indent + li_marker_len..].trim().is_empty() {
+            (
+                line_start + li_indent + li_marker_len,
+                true,
+                body_indent.clone(),
+                body_indent,
+            )
+        } else {
+            let trimmed = before_open.trim_end_matches([' ', '\t']);
+            (
+                line_start + trimmed.len(),
+                true,
+                body_indent.clone(),
+                body_indent,
+            )
+        }
+    } else {
+        let trimmed = before_open.trim_end_matches([' ', '\t']);
+        (
+            line_start + trimmed.len(),
+            true,
+            indent.to_string(),
+            indent.to_string(),
+        )
+    };
+
+    let tail = if after_close.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n{tail_prefix}{}", after_close.trim_start())
+    };
+    let (replacement, mid) = if leading_nl {
+        let rep = format!("\n{block_prefix}$$\n{block_prefix}\n{block_prefix}$${tail}");
+        let m = rep_start + 1 + block_prefix.len() + 3 + block_prefix.len();
+        (rep, m)
+    } else {
+        let rep = format!("$$\n{block_prefix}\n{block_prefix}$${tail}");
+        let m = rep_start + 3 + block_prefix.len();
+        (rep, m)
+    };
+    doc.replace_range(rep_start, line_end, &replacement);
+    doc.set_cursor(mid, false);
+    true
+}
+
+fn handle_smart_pairing_text(doc: &mut Document, text: &str) -> bool {
+    let mut chars = text.chars();
+    let Some(ch) = chars.next() else {
+        return false;
+    };
+    if chars.next().is_some() {
+        return false;
+    }
+
+    let in_code = doc.is_cursor_in_code_block();
+    let in_math = doc.is_cursor_in_math();
+
+    // Selection wrap
+    if let Some((s, e)) = doc.selection_range() {
+        if s < e {
+            let close = match ch {
+                '(' => ')',
+                '[' => ']',
+                '{' => '}',
+                '"' => '"',
+                '\'' => '\'',
+                '`' => '`',
+                '$' if !in_code => '$',
+                _ => return false,
+            };
+            let sel = doc.slice_string(s, e);
+            let wrapped = format!("{ch}{sel}{close}");
+            doc.insert_text(&wrapped);
+            doc.selection_anchor = Some(s + ch.len_utf8());
+            doc.cursor_byte = s + ch.len_utf8() + sel.len();
+            return true;
+        }
+    }
+
+    // Protect LaTeX escapes like `\{`, `\[`, `\(`, `\$`, `\"`, `\'`, `\``
+    if is_escaped_before_cursor(doc) {
+        return false;
+    }
+
+    let prev = doc.char_before_cursor();
+    let next = doc.char_after_cursor();
+
+    // Upgrade `$|$` + `$` -> `$$|$$` and `[|]` + `[` -> `[[|]]`
+    if ch == '$' && !in_code && prev == Some('$') && next == Some('$') && should_upgrade_dollar_pair(doc) {
+        let cur = doc.cursor_byte;
+        doc.insert_text("$$");
+        doc.set_cursor(cur + 1, false);
+        return true;
+    }
+    if ch == '$' && !in_code && prev == Some('$') && next.is_none() {
+        let prev_b = doc.prev_char_pos(doc.cursor_byte);
+        let prev2_b = doc.prev_char_pos(prev_b);
+        if prev_char_before_byte(doc, prev_b) == Some('$') && !is_escaped_at_byte(doc, prev2_b) {
+            return false;
+        }
+    }
+    if ch == '[' && prev == Some('[') && next == Some(']') {
+        let cur = doc.cursor_byte;
+        doc.insert_text("[]");
+        doc.set_cursor(cur + 1, false);
+        return true;
+    }
+
+    // Overtype closing delimiter
+    let should_overtype = match ch {
+        ')' | ']' | '}' | '"' | '`' => next == Some(ch),
+        '$' => !in_code && next == Some('$'),
+        '\'' => !in_math && next == Some('\''),
+        _ => false,
+    };
+    if should_overtype {
+        let next_b = doc.next_char_pos(doc.cursor_byte);
+        doc.set_cursor(next_b, false);
+        return true;
+    }
+
+    // Auto-pair opening delimiter
+    let close = match ch {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '"' => '"',
+        '\'' => '\'',
+        '`' => '`',
+        '$' if !in_code => '$',
+        _ => return false,
+    };
+
+    // Protect math derivatives like `f'(x)` and ASCII contractions like `don't`
+    if ch == '\'' && (in_math || prev.is_some_and(|c| c.is_ascii_alphanumeric())) {
+        return false;
+    }
+
+    let ok_next = match next {
+        None => true,
+        Some(c) => {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ')' | ']'
+                        | '}'
+                        | ','
+                        | '.'
+                        | ';'
+                        | ':'
+                        | '!'
+                        | '?'
+                        | '$'
+                        | '"'
+                        | '\''
+                        | '`'
+                        | '，'
+                        | '。'
+                        | '；'
+                        | '：'
+                        | '！'
+                        | '？'
+                        | '、'
+                        | '）'
+                        | '】'
+                        | '》'
+                )
+        }
+    };
+    if !ok_next {
+        return false;
+    }
+
+    let pair = format!("{ch}{close}");
+    let cur = doc.cursor_byte;
+    doc.insert_text(&pair);
+    doc.set_cursor(cur + ch.len_utf8(), false);
+    true
+}
+
+fn looks_like_image_filename(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.contains('\n') || t.contains('\r') {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic"]
+        .iter()
+        .any(|ext| low.ends_with(ext))
+}
+
+fn save_and_insert_clipboard_image(
+    doc: &mut Document,
+    extra: &EditorExtra<'_>,
+    img: &crate::clipboard::ClipboardImage,
+    actions: &mut Vec<EditorAction>,
+) {
+    let Some(doc_path) = extra.doc_path else {
+        actions.push(EditorAction::Toast("请先保存当前笔记后再粘贴图片".to_string()));
+        return;
+    };
+    match crate::clipboard::save_clipboard_image(doc_path, extra.attachments_folder, img) {
+        Ok((abs_path, wiki_target)) => {
+            doc.insert_text(&format!("![[{wiki_target}]]"));
+            actions.push(EditorAction::ImagePasted {
+                path: abs_path,
+                wiki_target,
+            });
+        }
+        Err(e) => {
+            actions.push(EditorAction::Toast(e));
+        }
+    }
+}
+
+fn try_paste_clipboard_image_file_url(
+    doc: &mut Document,
+    extra: &EditorExtra<'_>,
+    actions: &mut Vec<EditorAction>,
+) -> bool {
+    let Some(img) = crate::clipboard::read_clipboard_file_url_image() else {
+        return false;
+    };
+    save_and_insert_clipboard_image(doc, extra, &img, actions);
+    true
+}
+
+fn try_paste_clipboard_image(
+    doc: &mut Document,
+    extra: &EditorExtra<'_>,
+    fallback_image: Option<&egui::ColorImage>,
+    actions: &mut Vec<EditorAction>,
+) -> bool {
+    if let Some(img) = crate::clipboard::read_clipboard_image() {
+        save_and_insert_clipboard_image(doc, extra, &img, actions);
+        return true;
+    }
+    if let Some(ci) = fallback_image {
+        let pixels = ci.pixels();
+        let sz = ci.resolution();
+        let mut rgba = Vec::with_capacity(pixels.len() * 4);
+        for px in pixels {
+            rgba.extend_from_slice(&px.to_srgba_unmultiplied());
+        }
+        if let Some(png_bytes) =
+            crate::clipboard::encode_rgba_to_png(sz[0], sz[1], &rgba)
+        {
+            let img = crate::clipboard::ClipboardImage {
+                bytes: png_bytes,
+                ext: "png",
+            };
+            save_and_insert_clipboard_image(doc, extra, &img, actions);
+            return true;
+        }
+    }
+    false
 }
 
 fn wrap_selection_or_insert(doc: &mut Document, open: &str, close: &str, placeholder: &str) {
@@ -4844,6 +5847,9 @@ fn span_contains_cursor(
 fn estimate_block_height(block: &Block, font_size: f32) -> f32 {
     match &block.kind {
         BlockKind::Empty => (font_size * 0.95).max(16.0),
+        BlockKind::Frontmatter { entries, .. } => {
+            (entries.len().max(1) as f32 * (font_size * 1.40 + 4.0) + 44.0).max(56.0)
+        }
         BlockKind::HorizontalRule => 28.0,
         BlockKind::MathBlock { .. } => 86.0,
         BlockKind::CodeBlock { .. } => {
@@ -4872,6 +5878,7 @@ fn estimate_block_height(block: &Block, font_size: f32) -> f32 {
             font_size * scale * 1.62 + 24.0
         }
         BlockKind::Quote { .. } => (font_size * 1.65 + 18.0).max(34.0),
+        BlockKind::FootnoteDef { .. } => (font_size * 1.55 + 8.0).max(26.0),
         BlockKind::ListItem { .. } | BlockKind::Paragraph => (font_size * 1.65 + 8.0).max(28.0),
     }
 }
@@ -5116,17 +6123,39 @@ fn collect_galley_link_hits(
 ) {
     let gtext = galley.text();
     for span in spans {
-        let (target, is_wikilink, disp_start, disp_end) = match &span.kind {
+        let (payload, disp_start, disp_end) = match &span.kind {
             InlineSpanKind::WikiLink {
                 target,
                 display_start,
                 display_end,
-            } => (target.as_str(), true, *display_start, *display_end),
+            } => (
+                LinkPayload::Url {
+                    target: target.clone(),
+                    is_wikilink: true,
+                },
+                *display_start,
+                *display_end,
+            ),
             InlineSpanKind::Link {
                 url,
                 label_start,
                 label_end,
-            } => (url.as_str(), false, *label_start, *label_end),
+            } => (
+                LinkPayload::Url {
+                    target: url.clone(),
+                    is_wikilink: false,
+                },
+                *label_start,
+                *label_end,
+            ),
+            InlineSpanKind::FootnoteRef { label, .. } => (
+                LinkPayload::Footnote {
+                    label: label.clone(),
+                    to_def: true,
+                },
+                span.start,
+                span.end,
+            ),
             _ => continue,
         };
         if !is_clickable(span) {
@@ -5153,8 +6182,7 @@ fn collect_galley_link_hits(
                         Pos2::new(text_pos.x + r0.left(), text_pos.y + r0.top()),
                         Pos2::new(text_pos.x + r1.left(), text_pos.y + r1.bottom()),
                     ),
-                    target: target.to_string(),
-                    is_wikilink,
+                    payload,
                 });
             }
         } else {
@@ -5165,8 +6193,7 @@ fn collect_galley_link_hits(
                     Pos2::new(text_pos.x + r0.left(), text_pos.y + r0.top()),
                     Pos2::new(top_right, text_pos.y + r0.bottom()),
                 ),
-                target: target.to_string(),
-                is_wikilink,
+                payload: payload.clone(),
             });
             if r1.top() > r0.bottom() + 2.0 {
                 out.push(LinkHit {
@@ -5174,8 +6201,7 @@ fn collect_galley_link_hits(
                         Pos2::new(text_pos.x, text_pos.y + r0.bottom()),
                         Pos2::new(text_pos.x + max_width, text_pos.y + r1.top()),
                     ),
-                    target: target.to_string(),
-                    is_wikilink,
+                    payload: payload.clone(),
                 });
             }
             if r1.left() > 0.5 {
@@ -5184,8 +6210,7 @@ fn collect_galley_link_hits(
                         Pos2::new(text_pos.x, text_pos.y + r1.top()),
                         Pos2::new(text_pos.x + r1.left(), text_pos.y + r1.bottom()),
                     ),
-                    target: target.to_string(),
-                    is_wikilink,
+                    payload,
                 });
             }
         }
@@ -5546,6 +6571,7 @@ fn paint_rendered_table_box(
     macros: &MacroRegistry,
     palette: &ThemePalette,
     dpr: f32,
+    link_check: LinkCheck<'_>,
     interactive_hover: bool,
     hover_pointer: &mut bool,
     mut link_hits_out: Option<&mut Vec<LinkHit>>,
@@ -5629,7 +6655,7 @@ fn paint_rendered_table_box(
         h: f32,
         ascent: f32,
         kind: TableFlowKind,
-        link: Option<(String, bool)>,
+        link: Option<LinkPayload>,
     }
     enum TableFlowKind {
         Galley(Arc<Galley>),
@@ -5669,6 +6695,7 @@ fn paint_rendered_table_box(
                 None,
                 0,
                 None,
+                link_check,
             );
             job.wrap.max_width = inner_w;
             let galley = ui.fonts_mut(|f| f.layout_job(job));
@@ -5719,7 +6746,7 @@ fn paint_rendered_table_box(
         let push_text = |ui: &Ui,
                          txt: &str,
                          fmt: TextFormat,
-                         link: Option<(String, bool)>,
+                         link: Option<LinkPayload>,
                          flow_rows: &mut Vec<Vec<TableFlowItem>>,
                          row_heights: &mut Vec<f32>,
                          cur_row: &mut Vec<TableFlowItem>,
@@ -5774,7 +6801,7 @@ fn paint_rendered_table_box(
                     inner_start,
                     inner_end,
                 } => {
-                    let tex = &cell[*inner_start..*inner_end];
+                    let tex = cell[*inner_start..*inner_end].trim();
                     if let Ok(r) = math_renderer.get_or_render(
                         ui.ctx(),
                         tex,
@@ -5938,21 +6965,65 @@ fn paint_rendered_table_box(
                         &mut x,
                     );
                 }
+                InlineSpanKind::Highlight {
+                    inner_start,
+                    inner_end,
+                } => {
+                    push_text(
+                        ui,
+                        &cell[*inner_start..*inner_end],
+                        TextFormat {
+                            font_id: base_font.clone(),
+                            color: base_color,
+                            background: highlight_bg(palette),
+                            ..Default::default()
+                        },
+                        None,
+                        &mut flow_rows,
+                        &mut row_heights,
+                        &mut cur_row,
+                        &mut max_asc,
+                        &mut max_desc,
+                        &mut x,
+                    );
+                }
+                InlineSpanKind::Comment { .. } => {}
+                InlineSpanKind::FootnoteRef { label, .. } => {
+                    let tag = format!("[{label}]");
+                    push_text(
+                        ui,
+                        &tag,
+                        TextFormat {
+                            font_id: editor_fonts.bold((cell_font_size * 0.78).max(9.5)),
+                            color: palette.accent,
+                            ..Default::default()
+                        },
+                        Some(LinkPayload::Footnote {
+                            label: label.clone(),
+                            to_def: true,
+                        }),
+                        &mut flow_rows,
+                        &mut row_heights,
+                        &mut cur_row,
+                        &mut max_asc,
+                        &mut max_desc,
+                        &mut x,
+                    );
+                }
                 InlineSpanKind::Link {
                     label_start,
                     label_end,
                     url,
                 } => {
+                    let broken = !link_check.is_valid(url);
                     push_text(
                         ui,
                         &cell[*label_start..*label_end],
-                        TextFormat {
-                            font_id: base_font.clone(),
-                            color: palette.link,
-                            underline: Stroke::new(1.0, palette.link.gamma_multiply(0.55)),
-                            ..Default::default()
-                        },
-                        Some((url.clone(), false)),
+                        link_text_format(base_font.clone(), palette, broken),
+                        Some(LinkPayload::Url {
+                            target: url.clone(),
+                            is_wikilink: false,
+                        }),
                         &mut flow_rows,
                         &mut row_heights,
                         &mut cur_row,
@@ -5966,16 +7037,15 @@ fn paint_rendered_table_box(
                     display_start,
                     display_end,
                 } => {
+                    let broken = !link_check.is_valid(target);
                     push_text(
                         ui,
                         &cell[*display_start..*display_end],
-                        TextFormat {
-                            font_id: base_font.clone(),
-                            color: palette.link,
-                            underline: Stroke::new(1.0, palette.link.gamma_multiply(0.55)),
-                            ..Default::default()
-                        },
-                        Some((target.clone(), true)),
+                        link_text_format(base_font.clone(), palette, broken),
+                        Some(LinkPayload::Url {
+                            target: target.clone(),
+                            is_wikilink: true,
+                        }),
                         &mut flow_rows,
                         &mut row_heights,
                         &mut cur_row,
@@ -5991,21 +7061,22 @@ fn paint_rendered_table_box(
                     is_wiki,
                     ..
                 } => {
+                    let broken = !link_check.is_valid(target);
                     let lbl = if *alt_end > *alt_start {
                         &cell[*alt_start..*alt_end]
                     } else {
                         target.as_str()
                     };
+                    let mut fmt = link_text_format(base_font.clone(), palette, broken);
+                    fmt.italics = true;
                     push_text(
                         ui,
                         lbl,
-                        TextFormat {
-                            font_id: base_font.clone(),
-                            color: palette.link,
-                            italics: true,
-                            ..Default::default()
-                        },
-                        Some((target.clone(), *is_wiki)),
+                        fmt,
+                        Some(LinkPayload::Url {
+                            target: target.clone(),
+                            is_wikilink: *is_wiki,
+                        }),
                         &mut flow_rows,
                         &mut row_heights,
                         &mut cur_row,
@@ -6157,13 +7228,12 @@ fn paint_rendered_table_box(
                             TableFlowKind::Galley(g) => {
                                 let pos = Pos2::new(x_shift + it.x_off, baseline_y - base_asc);
                                 painter.galley(pos, Arc::clone(g), base_color);
-                                if let (Some(hits), Some((target, is_wikilink))) =
+                                if let (Some(hits), Some(payload)) =
                                     (link_hits_out.as_deref_mut(), &it.link)
                                 {
                                     hits.push(LinkHit {
                                         rect: Rect::from_min_size(pos, Vec2::new(it.w, it.h)),
-                                        target: target.clone(),
-                                        is_wikilink: *is_wikilink,
+                                        payload: payload.clone(),
                                     });
                                 }
                             }
@@ -6293,6 +7363,7 @@ fn build_inline_rich_job(
     preedit_rel: Option<usize>,
     preedit_len: usize,
     active_range: Option<std::ops::Range<usize>>,
+    link_check: LinkCheck<'_>,
 ) -> (LayoutJob, Option<CollapsedMap>) {
     let base_font = if base_bold {
         editor_fonts.bold(font_size)
@@ -6570,6 +7641,115 @@ fn build_inline_rich_job(
                     );
                 }
             }
+            InlineSpanKind::Highlight {
+                inner_start,
+                inner_end,
+            } => {
+                let is_s = inner_start.saturating_sub(hide_prefix).min(end);
+                let is_e = inner_end.saturating_sub(hide_prefix).min(end);
+                if span_active && is_s > rel_s {
+                    push_slice(
+                        &mut job,
+                        &mut map,
+                        &mut g_pos,
+                        rel_s,
+                        &display_text[rel_s..is_s],
+                        dim_fmt.clone(),
+                    );
+                }
+                push_slice(
+                    &mut job,
+                    &mut map,
+                    &mut g_pos,
+                    is_s,
+                    &display_text[is_s..is_e],
+                    TextFormat {
+                        font_id: base_font.clone(),
+                        color: base_color,
+                        background: highlight_bg(palette),
+                        ..Default::default()
+                    },
+                );
+                if span_active && end > is_e {
+                    push_slice(
+                        &mut job,
+                        &mut map,
+                        &mut g_pos,
+                        is_e,
+                        &display_text[is_e..end],
+                        dim_fmt.clone(),
+                    );
+                }
+            }
+            InlineSpanKind::Comment { .. } => {
+                if span_active {
+                    push_slice(
+                        &mut job,
+                        &mut map,
+                        &mut g_pos,
+                        rel_s,
+                        &display_text[rel_s..end],
+                        TextFormat {
+                            font_id: editor_fonts.regular(font_size * 0.92),
+                            color: palette.text_muted.gamma_multiply(0.65),
+                            italics: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            InlineSpanKind::FootnoteRef {
+                inner_start,
+                inner_end,
+                ..
+            } => {
+                let is_s = inner_start.saturating_sub(hide_prefix).min(end);
+                let is_e = inner_end.saturating_sub(hide_prefix).min(end);
+                if span_active {
+                    push_slice(
+                        &mut job,
+                        &mut map,
+                        &mut g_pos,
+                        rel_s,
+                        &display_text[rel_s..end],
+                        dim_fmt.clone(),
+                    );
+                } else {
+                    let fn_fmt = TextFormat {
+                        font_id: editor_fonts.bold((font_size * 0.78).max(10.0)),
+                        color: palette.accent,
+                        ..Default::default()
+                    };
+                    if rel_s < end {
+                        push_slice(
+                            &mut job,
+                            &mut map,
+                            &mut g_pos,
+                            rel_s,
+                            &display_text[rel_s..rel_s + 1],
+                            fn_fmt.clone(),
+                        );
+                    }
+                    push_slice(
+                        &mut job,
+                        &mut map,
+                        &mut g_pos,
+                        is_s,
+                        &display_text[is_s..is_e],
+                        fn_fmt.clone(),
+                    );
+                    if end > is_e {
+                        push_slice(
+                            &mut job,
+                            &mut map,
+                            &mut g_pos,
+                            end - 1,
+                            &display_text[end - 1..end],
+                            fn_fmt,
+                        );
+                    }
+                }
+            }
             InlineSpanKind::Math { .. } => {
                 let sub = build_latex_highlight_job(
                     &display_text[rel_s..end],
@@ -6593,10 +7773,11 @@ fn build_inline_rich_job(
                 }
             }
             InlineSpanKind::WikiLink {
+                target,
                 display_start,
                 display_end,
-                ..
             } => {
+                let broken = !link_check.is_valid(target);
                 let is_s = display_start.saturating_sub(hide_prefix).min(end);
                 let is_e = display_end.saturating_sub(hide_prefix).min(end);
                 if span_active && is_s > rel_s {
@@ -6615,12 +7796,7 @@ fn build_inline_rich_job(
                     &mut g_pos,
                     is_s,
                     &display_text[is_s..is_e],
-                    TextFormat {
-                        font_id: base_font.clone(),
-                        color: palette.link,
-                        underline: Stroke::new(1.0, palette.link.gamma_multiply(0.55)),
-                        ..Default::default()
-                    },
+                    link_text_format(base_font.clone(), palette, broken),
                 );
                 if span_active && end > is_e {
                     push_slice(
@@ -6636,8 +7812,9 @@ fn build_inline_rich_job(
             InlineSpanKind::Link {
                 label_start,
                 label_end,
-                ..
+                url,
             } => {
+                let broken = !link_check.is_valid(url);
                 let is_s = label_start.saturating_sub(hide_prefix).min(end);
                 let is_e = label_end.saturating_sub(hide_prefix).min(end);
                 if span_active && is_s > rel_s {
@@ -6656,12 +7833,7 @@ fn build_inline_rich_job(
                     &mut g_pos,
                     is_s,
                     &display_text[is_s..is_e],
-                    TextFormat {
-                        font_id: base_font.clone(),
-                        color: palette.link,
-                        underline: Stroke::new(1.0, palette.link.gamma_multiply(0.55)),
-                        ..Default::default()
-                    },
+                    link_text_format(base_font.clone(), palette, broken),
                 );
                 if span_active && end > is_e {
                     push_slice(
@@ -6677,10 +7849,14 @@ fn build_inline_rich_job(
             InlineSpanKind::Image {
                 alt_start,
                 alt_end,
+                target,
                 ..
             } => {
+                let broken = !link_check.is_valid(target);
                 let is_s = alt_start.saturating_sub(hide_prefix).min(end);
                 let is_e = alt_end.saturating_sub(hide_prefix).min(end);
+                let mut img_fmt = link_text_format(base_font.clone(), palette, broken);
+                img_fmt.italics = true;
                 if span_active {
                     push_slice(
                         &mut job,
@@ -6697,12 +7873,7 @@ fn build_inline_rich_job(
                         &mut g_pos,
                         is_s,
                         &display_text[is_s..is_e],
-                        TextFormat {
-                            font_id: base_font.clone(),
-                            color: palette.link,
-                            italics: true,
-                            ..Default::default()
-                        },
+                        img_fmt,
                     );
                 } else {
                     push_slice(
@@ -6711,12 +7882,7 @@ fn build_inline_rich_job(
                         &mut g_pos,
                         rel_s,
                         &display_text[rel_s..end],
-                        TextFormat {
-                            font_id: base_font.clone(),
-                            color: palette.link,
-                            italics: true,
-                            ..Default::default()
-                        },
+                        img_fmt,
                     );
                 }
             }
@@ -6828,10 +7994,11 @@ fn paint_callout_math_paragraph(
     math_renderer: &mut MathRenderer,
     macros: &MacroRegistry,
     dpr: f32,
+    link_check: LinkCheck<'_>,
     link_hits: &mut Vec<LinkHit>,
 ) -> f32 {
     enum Piece {
-        Text(Arc<Galley>, f32, f32, Option<(String, bool)>),
+        Text(Arc<Galley>, f32, f32, Option<LinkPayload>),
         Math(egui::TextureId, Vec2, f32),
     }
     let mut pieces: Vec<Piece> = Vec::new();
@@ -6840,7 +8007,7 @@ fn paint_callout_math_paragraph(
         color: palette.text_primary,
         ..Default::default()
     };
-    let push_txt = |ui: &Ui, s: &str, fmt: TextFormat, link: Option<(String, bool)>, out: &mut Vec<Piece>| {
+    let push_txt = |ui: &Ui, s: &str, fmt: TextFormat, link: Option<LinkPayload>, out: &mut Vec<Piece>| {
         for (ts, te) in split_wrappable_tokens(s) {
             let tok = &s[ts..te];
             let mut job = LayoutJob::default();
@@ -6881,18 +8048,31 @@ fn paint_callout_math_paragraph(
             InlineSpanKind::Strikethrough { inner_start, inner_end } => {
                 push_txt(ui, &text[*inner_start..*inner_end], TextFormat { font_id: editor_fonts.regular(font_size), color: palette.text_muted, strikethrough: Stroke::new(1.0, palette.text_muted), ..Default::default() }, None, &mut pieces);
             }
+            InlineSpanKind::Highlight { inner_start, inner_end } => {
+                push_txt(ui, &text[*inner_start..*inner_end], TextFormat { font_id: editor_fonts.regular(font_size), color: palette.text_primary, background: highlight_bg(palette), ..Default::default() }, None, &mut pieces);
+            }
+            InlineSpanKind::Comment { .. } => {}
+            InlineSpanKind::FootnoteRef { label, .. } => {
+                let tag = format!("[{label}]");
+                push_txt(ui, &tag, TextFormat { font_id: editor_fonts.bold((font_size * 0.78).max(9.5)), color: palette.accent, ..Default::default() }, Some(LinkPayload::Footnote { label: label.clone(), to_def: true }), &mut pieces);
+            }
             InlineSpanKind::Code { inner_start, inner_end } => {
                 push_txt(ui, &text[*inner_start..*inner_end], TextFormat { font_id: FontId::monospace(font_size * 0.88), color: palette.inline_code, background: palette.bg_code, ..Default::default() }, None, &mut pieces);
             }
             InlineSpanKind::WikiLink { target, display_start, display_end } => {
-                push_txt(ui, &text[*display_start..*display_end], TextFormat { font_id: editor_fonts.regular(font_size), color: palette.link, underline: Stroke::new(1.0, palette.link.gamma_multiply(0.55)), ..Default::default() }, Some((target.clone(), true)), &mut pieces);
+                let broken = !link_check.is_valid(target);
+                push_txt(ui, &text[*display_start..*display_end], link_text_format(editor_fonts.regular(font_size), palette, broken), Some(LinkPayload::Url { target: target.clone(), is_wikilink: true }), &mut pieces);
             }
             InlineSpanKind::Link { label_start, label_end, url } => {
-                push_txt(ui, &text[*label_start..*label_end], TextFormat { font_id: editor_fonts.regular(font_size), color: palette.link, underline: Stroke::new(1.0, palette.link.gamma_multiply(0.55)), ..Default::default() }, Some((url.clone(), false)), &mut pieces);
+                let broken = !link_check.is_valid(url);
+                push_txt(ui, &text[*label_start..*label_end], link_text_format(editor_fonts.regular(font_size), palette, broken), Some(LinkPayload::Url { target: url.clone(), is_wikilink: false }), &mut pieces);
             }
             InlineSpanKind::Image { alt_start, alt_end, target, is_wiki, .. } => {
+                let broken = !link_check.is_valid(target);
                 let lbl = if *alt_end > *alt_start { &text[*alt_start..*alt_end] } else { target.as_str() };
-                push_txt(ui, lbl, TextFormat { font_id: editor_fonts.regular(font_size), color: palette.link, italics: true, ..Default::default() }, Some((target.clone(), *is_wiki)), &mut pieces);
+                let mut fmt = link_text_format(editor_fonts.regular(font_size), palette, broken);
+                fmt.italics = true;
+                push_txt(ui, lbl, fmt, Some(LinkPayload::Url { target: target.clone(), is_wikilink: *is_wiki }), &mut pieces);
             }
         }
         cur = sp.end;
@@ -6933,11 +8113,10 @@ fn paint_callout_math_paragraph(
             match p {
                 Piece::Text(g, w, h, link) => {
                     let pos = Pos2::new(x_start + ox, base_y - font_size * 0.86);
-                    if let Some((target, is_wiki)) = link {
+                    if let Some(payload) = link {
                         link_hits.push(LinkHit {
                             rect: Rect::from_min_size(pos, Vec2::new(w, h)),
-                            target,
-                            is_wikilink: is_wiki,
+                            payload,
                         });
                     }
                     painter.galley(pos, g, palette.text_primary);
@@ -7743,6 +8922,9 @@ mod tests {
                         vault_root: None,
                         media: None,
                         allow_scroll,
+                        smart_pairing: true,
+                        attachments_folder: "assets",
+                        valid_links: None,
                     };
                     editor.ui_with_extra(
                         ui,
@@ -7828,6 +9010,286 @@ mod tests {
             after_overlay_blocked, after_unblocked,
             "expected overlay layer to block wheel scrolling underneath it"
         );
+    }
+
+    #[test]
+    fn smart_pairing_handles_pairs_upgrades_escapes_derivatives_and_wrapping() {
+        // 1. Auto-pair `$` -> `$|$`, upgrade `$|$` + `$` -> `$$|$$`, and Enter splits `$$|$$`
+        let mut doc = Document::new("");
+        assert!(handle_smart_pairing_text(&mut doc, "$"));
+        assert_eq!(doc.full_text(), "$$");
+        assert_eq!(doc.cursor_byte, 1);
+
+        assert!(handle_smart_pairing_text(&mut doc, "$"));
+        assert_eq!(doc.full_text(), "$$$$");
+        assert_eq!(doc.cursor_byte, 2);
+
+        // 2. Auto-pair `[` -> `[|]`, upgrade `[|]` + `[` -> `[[|]]`
+        let mut doc = Document::new("");
+        assert!(handle_smart_pairing_text(&mut doc, "["));
+        assert_eq!(doc.full_text(), "[]");
+        assert_eq!(doc.cursor_byte, 1);
+        assert!(handle_smart_pairing_text(&mut doc, "["));
+        assert_eq!(doc.full_text(), "[[]]");
+        assert_eq!(doc.cursor_byte, 2);
+
+        // 3. Overtype closer and backspace empty pair
+        let mut doc = Document::new("");
+        assert!(handle_smart_pairing_text(&mut doc, "("));
+        assert_eq!(doc.full_text(), "()");
+        assert_eq!(doc.cursor_byte, 1);
+        assert!(handle_smart_pairing_text(&mut doc, ")"));
+        assert_eq!(doc.cursor_byte, 2);
+
+        let mut doc = Document::new("");
+        assert!(handle_smart_pairing_text(&mut doc, "{"));
+        assert_eq!(doc.full_text(), "{}");
+        assert!(doc.delete_pair_at_cursor());
+        assert_eq!(doc.full_text(), "");
+
+        // 4. Protect LaTeX escapes `\{`, `\[`, `\(`, `\$`, `\"`
+        for ch in ["{", "[", "(", "$", "\""] {
+            let mut doc = Document::new("\\");
+            doc.cursor_byte = 1;
+            assert!(!handle_smart_pairing_text(&mut doc, ch), "escape \\{ch} must not pair");
+        }
+
+        // 5. Protect derivatives `f'(x)` / math mode `'` and English contractions `don't`
+        let mut doc = Document::new("f");
+        doc.cursor_byte = 1;
+        assert!(!handle_smart_pairing_text(&mut doc, "'"));
+
+        let mut doc = Document::new("$f$");
+        doc.cursor_byte = 2;
+        assert!(doc.is_cursor_in_math());
+        assert!(!handle_smart_pairing_text(&mut doc, "'"));
+
+        // 6. CJK prefix still auto-pairs `$`
+        let mut doc = Document::new("设");
+        doc.cursor_byte = "设".len();
+        assert!(handle_smart_pairing_text(&mut doc, "$"));
+        assert_eq!(doc.full_text(), "设$$");
+        assert_eq!(doc.cursor_byte, "设".len() + 1);
+
+        // 7. Selection wrap preserves inner selection
+        let mut doc = Document::new("hello");
+        doc.selection_anchor = Some(0);
+        doc.cursor_byte = 5;
+        assert!(handle_smart_pairing_text(&mut doc, "\""));
+        assert_eq!(doc.full_text(), "\"hello\"");
+        assert_eq!(doc.selected_text().as_deref(), Some("hello"));
+
+        // 8. Do not explode `$$|$$`, `$$x|$$`, `$$\nx\n|$$`, `设 $$x|$$`, `$a$|$b$`, or `$$|`
+        let mut doc = Document::new("$$$$");
+        doc.cursor_byte = 2;
+        assert!(handle_smart_pairing_text(&mut doc, "$"));
+        assert_eq!(doc.full_text(), "$$$$");
+        assert_eq!(doc.cursor_byte, 3);
+        assert!(handle_smart_pairing_text(&mut doc, "$"));
+        assert_eq!(doc.full_text(), "$$$$");
+        assert_eq!(doc.cursor_byte, 4);
+
+        let mut doc = Document::new("$$x$$");
+        doc.cursor_byte = 3;
+        assert!(handle_smart_pairing_text(&mut doc, "$"));
+        assert_eq!(doc.cursor_byte, 4);
+        assert!(handle_smart_pairing_text(&mut doc, "$"));
+        assert_eq!(doc.full_text(), "$$x$$");
+        assert_eq!(doc.cursor_byte, 5);
+
+        let mut doc = Document::new("$$\nx\n$$");
+        doc.cursor_byte = 5;
+        assert!(handle_smart_pairing_text(&mut doc, "$"));
+        assert_eq!(doc.cursor_byte, 6);
+        assert!(handle_smart_pairing_text(&mut doc, "$"));
+        assert_eq!(doc.full_text(), "$$\nx\n$$");
+        assert_eq!(doc.cursor_byte, 7);
+
+        let mut doc = Document::new("设 ");
+        doc.cursor_byte = "设 ".len();
+        assert!(handle_smart_pairing_text(&mut doc, "$"));
+        assert!(handle_smart_pairing_text(&mut doc, "$"));
+        assert_eq!(doc.full_text(), "设 $$$$");
+        assert_eq!(doc.cursor_byte, "设 $$".len());
+        doc.insert_text("x");
+        assert_eq!(doc.full_text(), "设 $$x$$");
+        assert_eq!(doc.blocks[0].inlines.len(), 1);
+        assert!(matches!(
+            doc.blocks[0].inlines[0].kind,
+            InlineSpanKind::Math { inner_start, inner_end }
+                if &doc.full_text()[inner_start..inner_end] == "x"
+        ));
+        assert!(handle_smart_pairing_text(&mut doc, "$"));
+        assert!(handle_smart_pairing_text(&mut doc, "$"));
+        assert_eq!(doc.full_text(), "设 $$x$$");
+        assert_eq!(doc.cursor_byte, "设 $$x$$".len());
+
+        let mut doc = Document::new("$a$$b$");
+        doc.cursor_byte = 3;
+        assert!(handle_smart_pairing_text(&mut doc, "$"));
+        assert_eq!(doc.full_text(), "$a$$b$");
+        assert_eq!(doc.cursor_byte, 4);
+
+        let mut doc = Document::new("$$");
+        doc.cursor_byte = 2;
+        assert!(!handle_smart_pairing_text(&mut doc, "$"));
+
+        // Escaped dollar before `$` still auto-pairs a fresh `$|$`
+        let mut doc = Document::new("\\$$");
+        doc.cursor_byte = 3;
+        assert!(handle_smart_pairing_text(&mut doc, "$"));
+        assert_eq!(doc.full_text(), "\\$$$$");
+        assert_eq!(doc.cursor_byte, 4);
+
+        // Split display math Enter handles inline prefix, quote, list, and trailing text
+        let mut doc = Document::new("设 $$$$");
+        doc.cursor_byte = "设 $$".len();
+        assert!(try_split_display_math_enter(&mut doc, 0, "设 $$$$", "设 $$".len(), ""));
+        assert_eq!(doc.full_text(), "设\n$$\n\n$$");
+        assert_eq!(doc.cursor_byte, "设\n$$\n".len());
+
+        let mut doc = Document::new("> $$$$");
+        doc.cursor_byte = 4;
+        assert!(try_split_display_math_enter(&mut doc, 0, "> $$$$", 4, ""));
+        assert_eq!(doc.full_text(), "> $$\n> \n> $$");
+        assert_eq!(doc.cursor_byte, "> $$\n> ".len());
+
+        let mut doc = Document::new("- $$$$");
+        doc.cursor_byte = 4;
+        assert!(try_split_display_math_enter(&mut doc, 0, "- $$$$", 4, ""));
+        assert_eq!(doc.full_text(), "- \n  $$\n  \n  $$");
+        assert_eq!(doc.cursor_byte, "- \n  $$\n  ".len());
+
+        let mut doc = Document::new("  $$$$ foo");
+        doc.cursor_byte = 4;
+        assert!(try_split_display_math_enter(&mut doc, 0, "  $$$$ foo", 4, "  "));
+        assert_eq!(doc.full_text(), "  $$\n  \n  $$\n  foo");
+        assert_eq!(doc.cursor_byte, "  $$\n  ".len());
+    }
+
+    #[test]
+    fn ime_commit_and_text_events_pair_double_dollars_consistently() {
+        let ctx = egui::Context::default();
+        let mut doc = Document::new("");
+        let mut editor = LivePreviewEditor::new();
+        editor.request_focus();
+        let mut mr = MathRenderer::new();
+        let macros = MacroRegistry::new();
+        let palette = ThemePalette::obsidian_night();
+        let editor_id = egui::Id::unique("test_ime_double_dollar");
+
+        for _ in 0..2 {
+            let mut inp = egui::RawInput::default();
+            inp.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0)));
+            inp.focused = true;
+            inp.events.push(Event::Ime(ImeEvent::Commit("$".to_string())));
+            run_editor_frame(&ctx, inp, &mut editor, &mut doc, &mut mr, &macros, &palette, editor_id);
+        }
+        assert_eq!(doc.full_text(), "$$$$");
+        assert_eq!(doc.cursor_byte, 2);
+        assert!(matches!(doc.blocks[0].kind, BlockKind::MathBlock { closed: true, .. }));
+    }
+
+    #[test]
+    fn enter_splits_display_math_and_continues_tasks() {
+        let ctx = egui::Context::default();
+        let mut doc = Document::new("$$$$");
+        doc.cursor_byte = 2;
+        let mut editor = LivePreviewEditor::new();
+        editor.request_focus();
+        let mut mr = MathRenderer::new();
+        let macros = MacroRegistry::new();
+        let palette = ThemePalette::obsidian_night();
+        let editor_id = egui::Id::unique("test_enter_splits_display_math");
+        let mut inp = egui::RawInput::default();
+        inp.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0)));
+        inp.focused = true;
+        run_editor_frame(&ctx, inp, &mut editor, &mut doc, &mut mr, &macros, &palette, editor_id);
+
+        let mut inp = egui::RawInput::default();
+        inp.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0)));
+        inp.focused = true;
+        inp.events.push(Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        run_editor_frame(&ctx, inp, &mut editor, &mut doc, &mut mr, &macros, &palette, editor_id);
+        assert_eq!(doc.full_text(), "$$\n\n$$");
+        assert_eq!(doc.cursor_byte, 3);
+
+        // Task list Enter continuation
+        assert_eq!(
+            smart_list_or_quote_enter("- [ ] todo", 10),
+            Some(EnterContinuation::Insert("\n- [ ] ".to_string()))
+        );
+        assert_eq!(
+            smart_list_or_quote_enter("- [x] done", 10),
+            Some(EnterContinuation::Insert("\n- [ ] ".to_string()))
+        );
+        assert_eq!(
+            smart_list_or_quote_enter("- [ ] ", 6),
+            Some(EnterContinuation::ClearEmptyMarker)
+        );
+    }
+
+    #[test]
+    fn syntax_extensions_and_single_undo_replace_all_work() {
+        let md = concat!(
+            "---\n",
+            "title: Demo\n",
+            "tags: [math, rust]\n",
+            "---\n\n",
+            "- [ ] task one\n",
+            "Text ==mark== %%hidden%% ref[^1]\n",
+            "[^1]: Footnote body\n",
+        );
+        let mut doc = Document::new(md);
+        assert!(matches!(doc.blocks[0].kind, BlockKind::Frontmatter { closed: true, .. }));
+        let task_block = doc
+            .blocks
+            .iter()
+            .find(|b| matches!(b.kind, BlockKind::ListItem { task: Some(false), .. }))
+            .unwrap()
+            .byte_start;
+        assert!(doc.toggle_task_item(task_block));
+        assert!(doc.full_text().contains("- [x] task one"));
+
+        let para = doc
+            .blocks
+            .iter()
+            .find(|b| matches!(b.kind, BlockKind::Paragraph))
+            .unwrap();
+        assert!(para.inlines.iter().any(|s| matches!(s.kind, InlineSpanKind::Highlight { .. })));
+        assert!(para.inlines.iter().any(|s| matches!(s.kind, InlineSpanKind::Comment { .. })));
+        assert!(para.inlines.iter().any(|s| matches!(s.kind, InlineSpanKind::FootnoteRef { ref label, .. } if label == "1")));
+
+        assert!(doc.find_footnote_def_byte("1").is_some());
+        assert!(doc.find_footnote_ref_byte("1").is_some());
+
+        // Single-undoable replace all
+        let mut d2 = Document::new("foo bar foo baz foo");
+        assert_eq!(d2.replace_all_matches("foo", "qux", true), 3);
+        assert_eq!(d2.full_text(), "qux bar qux baz qux");
+        d2.undo();
+        assert_eq!(d2.full_text(), "foo bar foo baz foo");
+    }
+
+    #[test]
+    fn valid_link_set_dims_deleted_target_only() {
+        let vault = Path::new("/vault");
+        let a = PathBuf::from("/vault/a.md");
+        let b = PathBuf::from("/vault/b.md");
+        let set_before = ValidLinkSet::from_vault_files(Some(vault), &[a.clone(), b]);
+        assert!(set_before.is_valid("b", Some(vault)));
+        assert!(set_before.is_valid("https://example.com", Some(vault)));
+        assert!(set_before.is_valid("#heading", Some(vault)));
+
+        let set_after_delete = ValidLinkSet::from_vault_files(Some(vault), &[a]);
+        assert!(!set_after_delete.is_valid("b", Some(vault)));
+        assert!(set_after_delete.is_valid("https://example.com", Some(vault)));
     }
 }
 

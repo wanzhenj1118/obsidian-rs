@@ -116,7 +116,7 @@ impl MathRenderer {
                 self.evict_lru();
             }
             let t0 = std::time::Instant::now();
-            let expanded = macros.expand_formula(raw_tex);
+            let expanded = crate::math_symbols::expand_formula(macros, raw_tex);
             let entry = render_formula_to_texture(
                 ctx,
                 &expanded,
@@ -191,7 +191,8 @@ fn render_formula_to_texture(
     if let Err(e) = validate_layout(&lbox) {
         return CacheEntry::Err(format!("布局超限: {e}"));
     }
-    let display_list = to_display_list(&lbox);
+    let mut display_list = to_display_list(&lbox);
+    let stix_overlays = crate::math_symbols::extract_stix_glyph_overlays(&mut display_list);
 
     let padding_pt = if display_mode { 6.0 } else { 2.0 };
     let render_opts = RenderOptions {
@@ -207,13 +208,24 @@ fn render_formula_to_texture(
         Err(e) => return CacheEntry::Err(format!("渲染错误: {e}")),
     };
 
-    let (w, h, rgba) = match decode_png_rgba(&png_bytes) {
+    let (w, h, mut rgba) = match decode_png_rgba(&png_bytes) {
         Ok(img) => img,
         Err(e) => return CacheEntry::Err(format!("解码错误: {e}")),
     };
 
     if w == 0 || h == 0 {
         return CacheEntry::Err("空图像".to_string());
+    }
+
+    if !stix_overlays.is_empty() {
+        crate::math_symbols::composite_stix_glyphs(
+            &mut rgba,
+            w,
+            h,
+            font_size_pt * dpr,
+            padding_pt * dpr,
+            &stix_overlays,
+        );
     }
 
     let color_image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);

@@ -1,19 +1,23 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Pos2, Rect, RichText,
     Sense, Stroke, StrokeKind, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
 };
 
+use crate::clipboard::sanitize_attachments_folder;
 use crate::config::{AppConfig, MarkdownReadingState, PdfReadingState, VaultState};
 use crate::document::{BlockKind, Document, InlineSpanKind};
 use crate::editor::{EditorAction, EditorFonts, FormatKind, LivePreviewEditor};
 use crate::file_tree::{can_move_into_dir, DraggedTreeItem, FileTree, TreeAction};
 use crate::icons::{icon_button, paint_icon, Icon};
+use crate::link_rewrite::{rewrite_links_for_move, ValidLinkSet};
 use crate::macros::{vault_macros_path, MacroRegistry};
+
+const AUTO_SAVE_DEBOUNCE_SECS: f32 = 1.5;
 use crate::math_renderer::MathRenderer;
 use crate::media_renderer::MediaRenderer;
 use crate::pdf_export::{export_markdown_to_pdf, PdfExportOptions, PdfFontStyle, PdfPaperSize};
@@ -453,6 +457,7 @@ impl ObsidianApp {
                     let mut win = win_arc.lock().unwrap();
                     let close_req = child_ctx.input(|i| i.viewport().close_requested());
                     if close_req && !win.close_confirmed {
+                        win.flush_auto_save_tabs();
                         if win.has_dirty_tabs() {
                             win.pending_close_window = true;
                         } else {
@@ -508,10 +513,16 @@ struct VaultWindow {
     fulltext_dirty: bool,
     fulltext_just_opened: bool,
     show_find_bar: bool,
+    show_replace_row: bool,
     find_query: String,
+    replace_query: String,
     find_case_sensitive: bool,
     find_active_idx: usize,
     find_just_opened: bool,
+    replace_just_opened: bool,
+    valid_links: ValidLinkSet,
+    valid_links_dirty: bool,
+    last_auto_save: Option<(String, Instant)>,
     show_export_pdf_modal: bool,
     export_pdf_paper: PdfPaperSize,
     export_pdf_font: PdfFontStyle,
@@ -591,10 +602,16 @@ impl VaultWindow {
             fulltext_dirty: true,
             fulltext_just_opened: false,
             show_find_bar: false,
+            show_replace_row: false,
             find_query: String::new(),
+            replace_query: String::new(),
             find_case_sensitive: false,
             find_active_idx: 0,
             find_just_opened: false,
+            replace_just_opened: false,
+            valid_links: ValidLinkSet::default(),
+            valid_links_dirty: true,
+            last_auto_save: None,
             show_export_pdf_modal: false,
             export_pdf_paper: PdfPaperSize::A4,
             export_pdf_font: PdfFontStyle::Sans,
@@ -636,7 +653,18 @@ impl VaultWindow {
     }
 
     fn sync_shared_settings(&mut self) {
-        let (rev, theme_id_str, dark_mode, font_family, font_size, editor_max_width, live_preview) = {
+        let (
+            rev,
+            theme_id_str,
+            dark_mode,
+            font_family,
+            font_size,
+            editor_max_width,
+            live_preview,
+            auto_save,
+            smart_pairing,
+            attachments_folder,
+        ) = {
             let s = self.shared.lock().unwrap();
             if s.settings_rev == self.last_settings_rev {
                 return;
@@ -649,6 +677,9 @@ impl VaultWindow {
                 s.config.font_size,
                 s.config.editor_max_width,
                 s.config.live_preview,
+                s.config.auto_save,
+                s.config.smart_pairing,
+                s.config.attachments_folder.clone(),
             )
         };
 
@@ -664,6 +695,9 @@ impl VaultWindow {
         self.config.font_size = font_size;
         self.config.editor_max_width = editor_max_width;
         self.config.live_preview = live_preview;
+        self.config.auto_save = auto_save;
+        self.config.smart_pairing = smart_pairing;
+        self.config.attachments_folder = attachments_folder;
 
         if theme_changed {
             self.palette = ThemePalette::from_id(new_theme_id);
@@ -701,6 +735,9 @@ impl VaultWindow {
             s.config.font_size = self.config.font_size;
             s.config.editor_max_width = self.config.editor_max_width;
             s.config.live_preview = self.config.live_preview;
+            s.config.auto_save = self.config.auto_save;
+            s.config.smart_pairing = self.config.smart_pairing;
+            s.config.attachments_folder = self.config.attachments_folder.clone();
             s.settings_rev += 1;
             self.last_settings_rev = s.settings_rev;
             s.config.save();
@@ -807,6 +844,7 @@ impl VaultWindow {
         self.file_tree.set_root(canonical.clone());
         self.vault_index.set_root(canonical.clone());
         self.media_renderer.set_vault_root(Some(canonical.clone()));
+        self.valid_links_dirty = true;
         self.outline_cache = None;
         self.backlinks_cache = None;
         self.fulltext_dirty = true;
@@ -1131,9 +1169,113 @@ impl VaultWindow {
         }
     }
 
-    fn save_tab(&mut self, idx: usize) {
-        let Some(tab) = self.tabs.get_mut(idx) else {
+    fn ensure_valid_links(&mut self) {
+        if !self.valid_links_dirty {
             return;
+        }
+        let files = self.file_tree.all_vault_files();
+        self.valid_links = ValidLinkSet::from_vault_files(self.vault_root.as_deref(), &files);
+        self.valid_links_dirty = false;
+    }
+
+    fn rewrite_vault_links_for_move(
+        &mut self,
+        old_canon: &Path,
+        new_canon: &Path,
+        is_dir: bool,
+    ) -> (usize, usize) {
+        let md_files = self.file_tree.all_markdown_files();
+        let vault_root = self.vault_root.clone();
+        let mut updated_files = 0usize;
+        let mut updated_links = 0usize;
+        let mut changed_paths = Vec::new();
+
+        for cur_path in md_files {
+            let cur_canon = std::fs::canonicalize(&cur_path).unwrap_or_else(|_| cur_path.clone());
+            let source_old = if cur_canon == new_canon {
+                old_canon.to_path_buf()
+            } else if is_dir {
+                rewrite_moved_path(&cur_canon, new_canon, old_canon)
+                    .unwrap_or_else(|| cur_canon.clone())
+            } else {
+                cur_canon.clone()
+            };
+
+            let open_idx = self.tabs.iter().position(|t| {
+                let tp = std::fs::canonicalize(&t.path).unwrap_or_else(|_| t.path.clone());
+                tp == cur_canon
+            });
+
+            if let Some(ti) = open_idx {
+                let (was_dirty, text) = match &self.tabs[ti].content {
+                    TabContent::Markdown { doc, .. } => (doc.is_dirty(), doc.full_text()),
+                    TabContent::Pdf { .. } => continue,
+                };
+                let (updated, count) = rewrite_links_for_move(
+                    &text,
+                    &source_old,
+                    &cur_canon,
+                    vault_root.as_deref(),
+                    old_canon,
+                    new_canon,
+                    is_dir,
+                );
+                if count > 0 {
+                    if let TabContent::Markdown { doc, editor, .. } = &mut self.tabs[ti].content {
+                        doc.rewrite_buffer_preserve_cursor(&updated);
+                        editor.reset_layout_cache();
+                        if !was_dirty && std::fs::write(&cur_canon, &updated).is_ok() {
+                            doc.mark_saved();
+                            self.recent_self_writes
+                                .insert(cur_canon.clone(), Instant::now());
+                        }
+                    }
+                    self.vault_index.update_live_content(&cur_canon, &updated);
+                    changed_paths.push(cur_canon);
+                    updated_files += 1;
+                    updated_links += count;
+                }
+            } else if let Ok(raw) = std::fs::read_to_string(&cur_canon) {
+                let normalized = raw.replace("\r\n", "\n");
+                let (updated, count) = rewrite_links_for_move(
+                    &normalized,
+                    &source_old,
+                    &cur_canon,
+                    vault_root.as_deref(),
+                    old_canon,
+                    new_canon,
+                    is_dir,
+                );
+                if count > 0 && std::fs::write(&cur_canon, &updated).is_ok() {
+                    self.recent_self_writes
+                        .insert(cur_canon.clone(), Instant::now());
+                    self.vault_index.update_live_content(&cur_canon, &updated);
+                    changed_paths.push(cur_canon);
+                    updated_files += 1;
+                    updated_links += count;
+                }
+            }
+        }
+
+        if !changed_paths.is_empty() {
+            self.vault_index.invalidate_paths(&changed_paths);
+            self.media_renderer.invalidate_paths(&changed_paths);
+        }
+        self.vault_index.mark_dirty();
+        self.backlinks_cache = None;
+        self.media_renderer.invalidate_resolved_paths();
+        self.fulltext_dirty = true;
+        self.valid_links_dirty = true;
+        (updated_files, updated_links)
+    }
+
+    fn save_tab(&mut self, idx: usize) {
+        self.save_tab_impl(idx, false);
+    }
+
+    fn save_tab_impl(&mut self, idx: usize, is_auto: bool) -> bool {
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return false;
         };
         let TabContent::Markdown {
             doc,
@@ -1141,10 +1283,15 @@ impl VaultWindow {
             ..
         } = &mut tab.content
         else {
-            self.save_config();
-            self.set_toast("已记忆当前 PDF 阅读位置");
-            return;
+            if !is_auto {
+                self.save_config();
+                self.set_toast("已记忆当前 PDF 阅读位置");
+            }
+            return true;
         };
+        if is_auto && *external_conflict {
+            return false;
+        }
         let text = doc.full_text();
         if let Some(parent) = tab.path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -1159,10 +1306,66 @@ impl VaultWindow {
                 self.media_renderer.invalidate_paths(std::slice::from_ref(&path));
                 self.fulltext_dirty = true;
                 self.recent_self_writes.insert(path, Instant::now());
-                self.set_toast(format!("已保存 {title}"));
+                if is_auto {
+                    self.last_auto_save = Some((title, Instant::now()));
+                } else {
+                    self.set_toast(format!("已保存 {title}"));
+                }
+                true
             }
             Err(e) => {
                 self.set_toast(format!("保存失败: {e}"));
+                false
+            }
+        }
+    }
+
+    fn tick_auto_save(&mut self, ctx: &egui::Context) {
+        if !self.config.auto_save {
+            return;
+        }
+        let mut due_indices = Vec::new();
+        let mut min_rem: Option<f32> = None;
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            if let TabContent::Markdown {
+                doc,
+                external_conflict,
+                ..
+            } = &tab.content
+            {
+                if *external_conflict || !doc.is_dirty() {
+                    continue;
+                }
+                if let Some(last_edit) = doc.last_edit_at {
+                    let elapsed = last_edit.elapsed().as_secs_f32();
+                    if elapsed >= AUTO_SAVE_DEBOUNCE_SECS {
+                        due_indices.push(idx);
+                    } else {
+                        let rem = (AUTO_SAVE_DEBOUNCE_SECS - elapsed).max(0.05);
+                        min_rem = Some(min_rem.map_or(rem, |m| m.min(rem)));
+                    }
+                }
+            }
+        }
+        for idx in due_indices {
+            self.save_tab_impl(idx, true);
+        }
+        if let Some(rem) = min_rem {
+            ctx.request_repaint_after(Duration::from_secs_f32(rem));
+        }
+    }
+
+    fn flush_auto_save_tabs(&mut self) {
+        if !self.config.auto_save {
+            return;
+        }
+        for idx in 0..self.tabs.len() {
+            let should_save = matches!(
+                &self.tabs[idx].content,
+                TabContent::Markdown { doc, external_conflict: false, .. } if doc.is_dirty()
+            );
+            if should_save {
+                self.save_tab_impl(idx, true);
             }
         }
     }
@@ -1209,6 +1412,7 @@ impl VaultWindow {
             }
         }
         self.file_tree.refresh();
+        self.valid_links_dirty = true;
         self.open_file(path);
         if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
             if let TabContent::Markdown { doc, editor, .. } = &mut tab.content {
@@ -1220,6 +1424,22 @@ impl VaultWindow {
     }
 
     fn close_tab(&mut self, idx: usize, force: bool) {
+        let Some(tab) = self.tabs.get(idx) else {
+            return;
+        };
+        if !force && tab.is_dirty() {
+            let can_auto_flush = self.config.auto_save
+                && matches!(
+                    &tab.content,
+                    TabContent::Markdown {
+                        external_conflict: false,
+                        ..
+                    }
+                );
+            if can_auto_flush {
+                self.save_tab_impl(idx, true);
+            }
+        }
         let Some(tab) = self.tabs.get(idx) else {
             return;
         };
@@ -1349,8 +1569,10 @@ impl VaultWindow {
         if tree_dirty {
             self.file_tree.refresh();
             self.vault_index.mark_dirty();
+            self.backlinks_cache = None;
             self.media_renderer.invalidate_resolved_paths();
             self.fulltext_dirty = true;
+            self.valid_links_dirty = true;
         }
         if reloaded_any {
             self.set_toast("已自动同步外部文件修改");
@@ -1379,6 +1601,8 @@ impl VaultWindow {
                 actions.push("export_pdf");
             } else if m.command && m.shift && i.key_pressed(Key::Enter) {
                 actions.push("toggle_zen");
+            } else if m.command && m.alt && !m.shift && i.key_pressed(Key::F) {
+                actions.push("replace_in_file");
             } else if m.command && !m.shift && i.key_pressed(Key::F) {
                 actions.push("find_in_file");
             } else if m.command && i.key_pressed(Key::O) {
@@ -1472,6 +1696,24 @@ impl VaultWindow {
                     if self.tabs.get(self.active_tab_idx).is_some_and(|t| !t.is_pdf()) {
                         self.show_find_bar = true;
                         self.find_just_opened = true;
+                    }
+                }
+                "replace_in_file" => {
+                    if self.tabs.get(self.active_tab_idx).is_some_and(|t| !t.is_pdf()) {
+                        if !self.show_find_bar {
+                            self.show_find_bar = true;
+                            self.show_replace_row = true;
+                            if self.find_query.is_empty() {
+                                self.find_just_opened = true;
+                            } else {
+                                self.replace_just_opened = true;
+                            }
+                        } else {
+                            self.show_replace_row = !self.show_replace_row;
+                            if self.show_replace_row {
+                                self.replace_just_opened = true;
+                            }
+                        }
                     }
                 }
                 "export_pdf" => {
@@ -1586,39 +1828,59 @@ impl VaultWindow {
                 TreeAction::CreateFolder(p) => {
                     let _ = std::fs::create_dir_all(&p);
                     self.file_tree.refresh();
+                    self.valid_links_dirty = true;
                 }
                 TreeAction::Rename { old, new } => {
+                    let is_dir = old.is_dir();
+                    let old_canon = std::fs::canonicalize(&old).unwrap_or_else(|_| old.clone());
                     if std::fs::rename(&old, &new).is_ok() {
                         let new_canon = std::fs::canonicalize(&new).unwrap_or(new);
                         {
                             let mut s = self.shared.lock().unwrap();
-                            if let Some(state) = s.config.markdown_positions.remove(&old) {
-                                s.config
-                                    .markdown_positions
-                                    .insert(new_canon.clone(), state);
-                            }
-                            if let Some(state) = s.config.pdf_positions.remove(&old) {
-                                s.config
-                                    .pdf_positions
-                                    .insert(new_canon.clone(), state);
+                            rewrite_path_map(&mut s.config.markdown_positions, &old_canon, &new_canon);
+                            rewrite_path_map(&mut s.config.pdf_positions, &old_canon, &new_canon);
+                        }
+                        if is_dir {
+                            let old_expanded: Vec<PathBuf> =
+                                self.file_tree.expanded.drain().collect();
+                            for p in old_expanded {
+                                let updated =
+                                    rewrite_moved_path(&p, &old_canon, &new_canon).unwrap_or(p);
+                                self.file_tree.expanded.insert(updated);
                             }
                         }
                         for tab in &mut self.tabs {
-                            if tab.path == old {
-                                tab.path = new_canon.clone();
-                                tab.title = new_canon
-                                    .file_stem()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("未命名")
-                                    .to_string();
+                            let tp_canon =
+                                std::fs::canonicalize(&tab.path).unwrap_or_else(|_| tab.path.clone());
+                            if let Some(updated) =
+                                rewrite_moved_path(&tp_canon, &old_canon, &new_canon)
+                                    .or_else(|| rewrite_moved_path(&tab.path, &old, &new_canon))
+                            {
+                                tab.path = updated;
+                                if !is_dir {
+                                    tab.title = tab
+                                        .path
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("未命名")
+                                        .to_string();
+                                }
                             }
                         }
                         self.file_tree.refresh();
+                        let (files_n, links_n) =
+                            self.rewrite_vault_links_for_move(&old_canon, &new_canon, is_dir);
                         self.save_config();
+                        if links_n > 0 {
+                            self.set_toast(format!(
+                                "已重命名并更新 {files_n} 个文件中的 {links_n} 处链接"
+                            ));
+                        }
                     }
                 }
                 TreeAction::Move { src, target_dir } => {
-                    if !can_move_into_dir(&src, &target_dir, src.is_dir()) {
+                    let is_dir = src.is_dir();
+                    if !can_move_into_dir(&src, &target_dir, is_dir) {
                         continue;
                     }
                     let Some(name) = src.file_name() else {
@@ -1632,39 +1894,51 @@ impl VaultWindow {
                         ));
                         continue;
                     }
+                    let src_canon = std::fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
                     match std::fs::rename(&src, &dest) {
                         Ok(()) => {
                             let dest_canon = std::fs::canonicalize(&dest).unwrap_or(dest);
                             {
                                 let mut s = self.shared.lock().unwrap();
-                                rewrite_path_map(&mut s.config.markdown_positions, &src, &dest_canon);
-                                rewrite_path_map(&mut s.config.pdf_positions, &src, &dest_canon);
+                                rewrite_path_map(&mut s.config.markdown_positions, &src_canon, &dest_canon);
+                                rewrite_path_map(&mut s.config.pdf_positions, &src_canon, &dest_canon);
                             }
                             let old_expanded: Vec<PathBuf> =
                                 self.file_tree.expanded.drain().collect();
                             for p in old_expanded {
                                 let updated =
-                                    rewrite_moved_path(&p, &src, &dest_canon).unwrap_or(p);
+                                    rewrite_moved_path(&p, &src_canon, &dest_canon).unwrap_or(p);
                                 self.file_tree.expanded.insert(updated);
                             }
                             for tab in &mut self.tabs {
+                                let tp_canon = std::fs::canonicalize(&tab.path)
+                                    .unwrap_or_else(|_| tab.path.clone());
                                 if let Some(updated) =
-                                    rewrite_moved_path(&tab.path, &src, &dest_canon)
+                                    rewrite_moved_path(&tp_canon, &src_canon, &dest_canon)
+                                        .or_else(|| rewrite_moved_path(&tab.path, &src, &dest_canon))
                                 {
                                     tab.path = updated;
                                 }
                             }
                             self.file_tree.expanded.insert(target_dir.clone());
                             self.file_tree.refresh();
-                            self.fulltext_dirty = true;
+                            let (files_n, links_n) =
+                                self.rewrite_vault_links_for_move(&src_canon, &dest_canon, is_dir);
                             self.save_config();
                             let folder_name =
                                 target_dir_label(&target_dir, self.vault_root.as_deref());
-                            self.set_toast(format!(
-                                "已将 {} 移动到 {}",
-                                name.to_string_lossy(),
-                                folder_name
-                            ));
+                            if links_n > 0 {
+                                self.set_toast(format!(
+                                    "已将 {} 移动到 {folder_name}，并更新 {files_n} 个文件中的 {links_n} 处链接",
+                                    name.to_string_lossy()
+                                ));
+                            } else {
+                                self.set_toast(format!(
+                                    "已将 {} 移动到 {}",
+                                    name.to_string_lossy(),
+                                    folder_name
+                                ));
+                            }
                         }
                         Err(e) => {
                             self.set_toast(format!("移动失败: {e}"));
@@ -1708,6 +1982,8 @@ impl VaultWindow {
                     if imported > 0 {
                         self.file_tree.expanded.insert(target_dir.clone());
                         self.file_tree.refresh();
+                        self.valid_links_dirty = true;
+                        self.media_renderer.invalidate_resolved_paths();
                         self.fulltext_dirty = true;
                         let folder_name = target_dir_label(&target_dir, self.vault_root.as_deref());
                         self.set_toast(format!("已导入 {imported} 个文件到 {folder_name}"));
@@ -1740,6 +2016,11 @@ impl VaultWindow {
                             self.active_tab_idx = self.tabs.len() - 1;
                         }
                         self.file_tree.refresh();
+                        self.vault_index.mark_dirty();
+                        self.backlinks_cache = None;
+                        self.media_renderer.invalidate_resolved_paths();
+                        self.fulltext_dirty = true;
+                        self.valid_links_dirty = true;
                         self.save_config();
                     }
                 }
@@ -3377,7 +3658,7 @@ impl VaultWindow {
                     }
                 }
                 BlockKind::MathBlock { .. } => math_blocks += 1,
-                BlockKind::Empty => {}
+                BlockKind::Empty | BlockKind::Frontmatter { .. } => {}
                 _ => paragraphs += 1,
             }
             for s in &b.inlines {
@@ -3605,6 +3886,59 @@ impl VaultWindow {
                             .size(10.5)
                             .color(palette.text_muted),
                     );
+
+                    // Subtle auto-save indicator (clickable to toggle)
+                    let active_md_state = self.tabs.get(self.active_tab_idx).and_then(|t| {
+                        match &t.content {
+                            TabContent::Markdown {
+                                doc,
+                                external_conflict,
+                                ..
+                            } => Some((doc.is_dirty(), *external_conflict)),
+                            TabContent::Pdf { .. } => None,
+                        }
+                    });
+                    let recently_auto_saved = self
+                        .last_auto_save
+                        .as_ref()
+                        .is_some_and(|(_, ts)| ts.elapsed().as_secs_f32() < 2.6);
+                    let (as_label, as_color) = if !self.config.auto_save {
+                        ("手动保存", palette.text_muted)
+                    } else if let Some((dirty, conflict)) = active_md_state {
+                        if conflict && dirty {
+                            ("冲突·未自动保存", palette.danger)
+                        } else if dirty {
+                            ("待自动保存…", palette.accent)
+                        } else if recently_auto_saved {
+                            ("已自动保存", palette.text_secondary)
+                        } else {
+                            ("自动保存", palette.text_muted)
+                        }
+                    } else {
+                        ("自动保存", palette.text_muted)
+                    };
+                    let as_resp = ui
+                        .add(
+                            egui::Label::new(RichText::new(as_label).size(10.5).color(as_color))
+                                .sense(Sense::click()),
+                        )
+                        .on_hover_text(if self.config.auto_save {
+                            "自动保存已开启（约 1.5s 防抖，冲突文件不覆盖），点击切换为手动保存"
+                        } else {
+                            "自动保存已关闭，点击开启（约 1.5s 防抖）"
+                        });
+                    if as_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if as_resp.clicked() {
+                        let next = !self.config.auto_save;
+                        self.update_global_setting(|cfg| cfg.auto_save = next);
+                        self.set_toast(if next {
+                            "已开启自动保存 (1.5s 防抖)"
+                        } else {
+                            "已关闭自动保存"
+                        });
+                    }
                 });
             });
         });
@@ -3619,7 +3953,7 @@ impl VaultWindow {
 
         let font_rows = self.available_fonts.len().div_ceil(2);
         let font_area_h = (font_rows as f32 * 38.0).min(186.0);
-        let popover_h = 248.0 + font_area_h;
+        let popover_h = 338.0 + font_area_h;
 
         egui::Window::new("appearance_popover")
             .id(self.win_id("appearance_popover"))
@@ -3918,6 +4252,46 @@ impl VaultWindow {
                             }
                         }
                     });
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // Editing toggles
+                let mut auto_save = self.config.auto_save;
+                if ui
+                    .checkbox(&mut auto_save, RichText::new("自动保存 (1.5s 防抖)").size(11.5).color(palette.text_secondary))
+                    .changed()
+                {
+                    self.update_global_setting(|cfg| cfg.auto_save = auto_save);
+                }
+                let mut smart_pairing = self.config.smart_pairing;
+                if ui
+                    .checkbox(&mut smart_pairing, RichText::new("智能括号 / 公式配对").size(11.5).color(palette.text_secondary))
+                    .changed()
+                {
+                    self.update_global_setting(|cfg| cfg.smart_pairing = smart_pairing);
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("附件文件夹").size(11.0).color(palette.text_muted));
+                    let mut folder_buf = self.config.attachments_folder.clone();
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut folder_buf)
+                            .desired_width(130.0)
+                            .font(FontId::proportional(11.5))
+                            .hint_text("assets"),
+                    );
+                    if resp.changed() {
+                        self.update_global_setting(|cfg| cfg.attachments_folder = folder_buf);
+                    }
+                    if resp.lost_focus() {
+                        let clean = sanitize_attachments_folder(&self.config.attachments_folder);
+                        if clean != self.config.attachments_folder {
+                            self.update_global_setting(|cfg| cfg.attachments_folder = clean);
+                        }
+                    }
                 });
             });
 
@@ -4804,7 +5178,12 @@ impl VaultWindow {
         let mut pdf_state_to_persist: Option<(PathBuf, PdfReadingState)> = None;
         let mut markdown_state_to_persist: Option<(PathBuf, MarkdownReadingState)> = None;
         let mut copy_req: Option<(String, String)> = None;
+        let mut toast_req: Option<String> = None;
+        let mut pasted_image_toast: Option<String> = None;
         let vault_root_clone = self.vault_root.clone();
+        let smart_pairing_enabled = self.config.smart_pairing;
+        let attachments_folder_owned = sanitize_attachments_folder(&self.config.attachments_folder);
+        self.ensure_valid_links();
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(palette.bg_editor))
@@ -4904,6 +5283,9 @@ impl VaultWindow {
                                     vault_root: vault_root_clone.as_deref(),
                                     media: Some(&mut self.media_renderer),
                                     allow_scroll: !blocking_modal_open,
+                                    smart_pairing: smart_pairing_enabled,
+                                    attachments_folder: &attachments_folder_owned,
+                                    valid_links: Some(&self.valid_links),
                                 };
                                 let actions = editor.ui_with_extra(
                                     ui,
@@ -4932,6 +5314,12 @@ impl VaultWindow {
                                         }
                                         EditorAction::CopyText { text, toast } => {
                                             copy_req = Some((text, toast));
+                                        }
+                                        EditorAction::ImagePasted { wiki_target, .. } => {
+                                            pasted_image_toast = Some(wiki_target);
+                                        }
+                                        EditorAction::Toast(msg) => {
+                                            toast_req = Some(msg);
                                         }
                                         EditorAction::CursorOrContentChanged => {}
                                     }
@@ -5021,6 +5409,15 @@ impl VaultWindow {
         if do_save_active {
             self.save_active_tab();
         }
+        if let Some(wiki_target) = pasted_image_toast {
+            self.file_tree.refresh();
+            self.valid_links_dirty = true;
+            self.media_renderer.invalidate_resolved_paths();
+            self.set_toast(format!("已粘贴图片：{wiki_target}"));
+        }
+        if let Some(msg) = toast_req {
+            self.set_toast(msg);
+        }
         if let Some((text, toast)) = copy_req {
             ctx.copy_text(text);
             self.set_toast(toast);
@@ -5056,9 +5453,12 @@ impl eframe::App for ObsidianApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(root) = &mut self.root_window {
             root.poll_watcher();
+            root.tick_auto_save(ctx);
         }
         for child in &self.children {
-            child.window.lock().unwrap().poll_watcher();
+            let mut win = child.window.lock().unwrap();
+            win.poll_watcher();
+            win.tick_auto_save(ctx);
         }
         self.process_shared_requests(ctx);
     }
@@ -5072,6 +5472,7 @@ impl eframe::App for ObsidianApp {
 
         if let Some(root) = &mut self.root_window {
             if close_root_req && !root.close_confirmed {
+                root.flush_auto_save_tabs();
                 if root.has_dirty_tabs() {
                     root.pending_close_window = true;
                     ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::CancelClose);
@@ -5109,6 +5510,12 @@ impl eframe::App for ObsidianApp {
     fn on_exit(&mut self) {
         if self.exiting {
             return;
+        }
+        if let Some(root) = &mut self.root_window {
+            root.flush_auto_save_tabs();
+        }
+        for child in &self.children {
+            child.window.lock().unwrap().flush_auto_save_tabs();
         }
         let mut s = self.shared.lock().unwrap();
         let mut open_vaults = Vec::new();
@@ -5447,6 +5854,8 @@ impl VaultWindow {
     fn render_find_bar(&mut self, ui: &mut egui::Ui) {
         let palette = self.palette.clone();
         let mut jump_to: Option<(usize, usize)> = None;
+        let mut do_replace_one = false;
+        let mut do_replace_all = false;
         let mut close = false;
 
         let active_text = self.tabs.get(self.active_tab_idx).and_then(|t| match &t.content {
@@ -5467,85 +5876,169 @@ impl VaultWindow {
             .fill(palette.bg_elevated)
             .inner_margin(Margin::symmetric(14, 6))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                    paint_icon(ui.painter(), ir, Icon::Search, palette.text_muted);
-
-                    let prev_q = self.find_query.clone();
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.find_query)
-                            .hint_text("查找当前文档内容...")
-                            .font(FontId::proportional(12.5))
-                            .desired_width(220.0),
-                    );
-                    if self.find_just_opened {
-                        resp.request_focus();
-                        self.find_just_opened = false;
-                    }
-                    if self.find_query != prev_q {
-                        self.find_active_idx = 0;
-                        if let Some(txt) = active_text.as_deref() {
-                            let new_hits = find_all_in_text(txt, &self.find_query, self.find_case_sensitive);
-                            if let Some(&first) = new_hits.first() {
-                                jump_to = Some(first);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let toggle_lbl = if self.show_replace_row { "▾" } else { "▸" };
+                        let toggle_btn = ui.add(
+                            egui::Button::new(
+                                RichText::new(toggle_lbl)
+                                    .size(11.5)
+                                    .color(palette.text_secondary),
+                            )
+                            .fill(if self.show_replace_row {
+                                palette.accent_soft
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::NONE)
+                            .min_size(Vec2::new(20.0, 22.0)),
+                        );
+                        if toggle_btn
+                            .on_hover_text("切换替换栏 (Cmd+Alt+F)")
+                            .clicked()
+                        {
+                            self.show_replace_row = !self.show_replace_row;
+                            if self.show_replace_row {
+                                self.replace_just_opened = true;
                             }
                         }
-                    }
 
-                    let aa = ui.add(
-                        egui::Button::new(
-                            RichText::new("Aa")
-                                .size(11.0)
-                                .color(if self.find_case_sensitive { palette.accent } else { palette.text_muted }),
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                        paint_icon(ui.painter(), ir, Icon::Search, palette.text_muted);
+
+                        let prev_q = self.find_query.clone();
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.find_query)
+                                .hint_text("查找当前文档内容...")
+                                .font(FontId::proportional(12.5))
+                                .desired_width(220.0),
+                        );
+                        if self.find_just_opened {
+                            resp.request_focus();
+                            self.find_just_opened = false;
+                        }
+                        if self.find_query != prev_q {
+                            self.find_active_idx = 0;
+                            if let Some(txt) = active_text.as_deref() {
+                                let new_hits =
+                                    find_all_in_text(txt, &self.find_query, self.find_case_sensitive);
+                                if let Some(&first) = new_hits.first() {
+                                    jump_to = Some(first);
+                                }
+                            }
+                        }
+
+                        let aa = ui.add(
+                            egui::Button::new(
+                                RichText::new("Aa").size(11.0).color(if self.find_case_sensitive {
+                                    palette.accent
+                                } else {
+                                    palette.text_muted
+                                }),
+                            )
+                            .fill(if self.find_case_sensitive {
+                                palette.accent_soft
+                            } else {
+                                palette.bg_input
+                            })
+                            .min_size(Vec2::new(26.0, 22.0)),
+                        );
+                        if aa.on_hover_text("区分大小写").clicked() {
+                            self.find_case_sensitive = !self.find_case_sensitive;
+                        }
+
+                        let count_lbl = if self.find_query.is_empty() {
+                            "".to_string()
+                        } else if hits.is_empty() {
+                            "无匹配".to_string()
+                        } else {
+                            format!("{} / {}", self.find_active_idx + 1, hits.len())
+                        };
+                        ui.label(RichText::new(count_lbl).size(11.0).color(palette.text_muted));
+
+                        let enter_pressed =
+                            resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        let shift_held = ui.input(|i| i.modifiers.shift);
+                        if (ui
+                            .add(egui::Button::new("↑").min_size(Vec2::new(24.0, 22.0)))
+                            .clicked()
+                            || (enter_pressed && shift_held))
+                            && !hits.is_empty()
+                        {
+                            self.find_active_idx =
+                                (self.find_active_idx + hits.len() - 1) % hits.len();
+                            jump_to = Some(hits[self.find_active_idx]);
+                        }
+                        if (ui
+                            .add(egui::Button::new("↓").min_size(Vec2::new(24.0, 22.0)))
+                            .clicked()
+                            || (enter_pressed && !shift_held))
+                            && !hits.is_empty()
+                        {
+                            self.find_active_idx = (self.find_active_idx + 1) % hits.len();
+                            jump_to = Some(hits[self.find_active_idx]);
+                        }
+                        if icon_button(
+                            ui,
+                            Icon::Close,
+                            22.0,
+                            11.0,
+                            false,
+                            palette.text_muted,
+                            palette.heading,
+                            palette.bg_tab_hover,
+                            palette.accent_soft,
+                            "关闭 (Esc)",
                         )
-                        .fill(if self.find_case_sensitive { palette.accent_soft } else { palette.bg_input })
-                        .min_size(Vec2::new(26.0, 22.0)),
-                    );
-                    if aa.on_hover_text("区分大小写").clicked() {
-                        self.find_case_sensitive = !self.find_case_sensitive;
-                    }
+                        .clicked()
+                        {
+                            close = true;
+                        }
+                    });
 
-                    let count_lbl = if self.find_query.is_empty() {
-                        "".to_string()
-                    } else if hits.is_empty() {
-                        "无匹配".to_string()
-                    } else {
-                        format!("{} / {}", self.find_active_idx + 1, hits.len())
-                    };
-                    ui.label(RichText::new(count_lbl).size(11.0).color(palette.text_muted));
-
-                    let enter_pressed = resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    let shift_held = ui.input(|i| i.modifiers.shift);
-                    if (ui.add(egui::Button::new("↑").min_size(Vec2::new(24.0, 22.0))).clicked()
-                        || (enter_pressed && shift_held))
-                        && !hits.is_empty()
-                    {
-                        self.find_active_idx = (self.find_active_idx + hits.len() - 1) % hits.len();
-                        jump_to = Some(hits[self.find_active_idx]);
-                    }
-                    if (ui.add(egui::Button::new("↓").min_size(Vec2::new(24.0, 22.0))).clicked()
-                        || (enter_pressed && !shift_held))
-                        && !hits.is_empty()
-                    {
-                        self.find_active_idx = (self.find_active_idx + 1) % hits.len();
-                        jump_to = Some(hits[self.find_active_idx]);
-                    }
-                    if icon_button(
-                        ui,
-                        Icon::Close,
-                        22.0,
-                        11.0,
-                        false,
-                        palette.text_muted,
-                        palette.heading,
-                        palette.bg_tab_hover,
-                        palette.accent_soft,
-                        "关闭 (Esc)",
-                    )
-                    .clicked()
-                    {
-                        close = true;
+                    if self.show_replace_row {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.add_space(39.0);
+                            let r_resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.replace_query)
+                                    .hint_text("替换为...")
+                                    .font(FontId::proportional(12.5))
+                                    .desired_width(220.0),
+                            );
+                            if self.replace_just_opened {
+                                r_resp.request_focus();
+                                self.replace_just_opened = false;
+                            }
+                            let enter_in_replace =
+                                r_resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                            let can_replace = !self.find_query.is_empty() && !hits.is_empty();
+                            if ui
+                                .add_enabled(
+                                    can_replace,
+                                    egui::Button::new(RichText::new("替换").size(11.5))
+                                        .min_size(Vec2::new(50.0, 22.0)),
+                                )
+                                .on_hover_text("替换当前匹配项并跳到下一个 (Enter)")
+                                .clicked()
+                                || (enter_in_replace && can_replace)
+                            {
+                                do_replace_one = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    can_replace,
+                                    egui::Button::new(RichText::new("全部替换").size(11.5))
+                                        .min_size(Vec2::new(66.0, 22.0)),
+                                )
+                                .on_hover_text("一次撤销即可回退全部替换")
+                                .clicked()
+                            {
+                                do_replace_all = true;
+                            }
+                        });
                     }
                 });
             });
@@ -5555,7 +6048,45 @@ impl VaultWindow {
             Stroke::new(1.0, palette.border_subtle),
         );
 
-        if let Some((s, e)) = jump_to {
+        if do_replace_all && !self.find_query.is_empty() {
+            let mut replaced_count = 0usize;
+            if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                if let TabContent::Markdown { doc, editor, .. } = &mut tab.content {
+                    replaced_count = doc.replace_all_matches(
+                        &self.find_query,
+                        &self.replace_query,
+                        self.find_case_sensitive,
+                    );
+                    editor.reset_layout_cache();
+                }
+            }
+            self.find_active_idx = 0;
+            if replaced_count > 0 {
+                self.set_toast(format!("已替换 {replaced_count} 处"));
+            }
+        } else if do_replace_one && !self.find_query.is_empty() && !hits.is_empty() {
+            let (s, e) = hits[self.find_active_idx % hits.len()];
+            let repl_len = self.replace_query.len();
+            if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                if let TabContent::Markdown { doc, editor, .. } = &mut tab.content {
+                    doc.replace_range(s, e, &self.replace_query);
+                    let updated = doc.full_text();
+                    let next_hits =
+                        find_all_in_text(&updated, &self.find_query, self.find_case_sensitive);
+                    if !next_hits.is_empty() {
+                        let next_idx = next_hits
+                            .iter()
+                            .position(|&(hs, _)| hs >= s + repl_len)
+                            .unwrap_or(0);
+                        self.find_active_idx = next_idx;
+                        let (ns, ne) = next_hits[next_idx];
+                        editor.jump_to_range(doc, ns, ne);
+                    } else {
+                        self.find_active_idx = 0;
+                    }
+                }
+            }
+        } else if let Some((s, e)) = jump_to {
             if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
                 if let TabContent::Markdown { doc, editor, .. } = &mut tab.content {
                     editor.jump_to_range(doc, s, e);

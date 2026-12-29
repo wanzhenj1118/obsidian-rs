@@ -90,6 +90,9 @@ pub struct AppConfig {
     pub font_family: String,
     pub editor_max_width: f32,
     pub live_preview: bool,
+    pub auto_save: bool,
+    pub smart_pairing: bool,
+    pub attachments_folder: String,
     pub window_width: f32,
     pub window_height: f32,
 }
@@ -115,6 +118,9 @@ impl Default for AppConfig {
             font_family: "system".to_string(),
             editor_max_width: 820.0,
             live_preview: true,
+            auto_save: true,
+            smart_pairing: true,
+            attachments_folder: "assets".to_string(),
             window_width: 1260.0,
             window_height: 800.0,
         }

@@ -144,16 +144,27 @@ impl MacroRegistry {
 
     /// Expand custom macros in a LaTeX math expression and strip inline definition directives
     /// so the underlying renderer receives clean standard LaTeX.
+    #[allow(dead_code)]
     pub fn expand(&self, input: &str) -> String {
         let stripped = strip_inline_definitions(&strip_comments(input));
         if self.defs.is_empty() {
             return stripped;
         }
-        expand_with_limit(&stripped, &self.defs, 0, 12, 64 * 1024)
+        expand_with_limit(&stripped, &self.defs, None, 0, 12, 64 * 1024)
     }
 
     /// Expand a formula using both vault macros and any inline definitions inside the formula itself.
     pub fn expand_formula(&self, input: &str) -> String {
+        self.expand_formula_inner(input, None)
+    }
+
+    /// Expand a formula with user macros taking precedence over `fallback` built-in macros.
+    pub fn expand_formula_with_fallback(&self, input: &str, fallback: &MacroRegistry) -> String {
+        self.expand_formula_inner(input, Some(fallback))
+    }
+
+    fn expand_formula_inner(&self, input: &str, fallback: Option<&MacroRegistry>) -> String {
+        let fb_defs = fallback.map(|f| &f.defs);
         if input.contains("\\newcommand")
             || input.contains("\\renewcommand")
             || input.contains("\\providecommand")
@@ -163,9 +174,17 @@ impl MacroRegistry {
         {
             let mut local = self.clone();
             local.load_tex_str(input);
-            local.expand(input)
+            let stripped = strip_inline_definitions(&strip_comments(input));
+            if local.defs.is_empty() && fb_defs.is_none_or(HashMap::is_empty) {
+                return stripped;
+            }
+            expand_with_limit(&stripped, &local.defs, fb_defs, 0, 12, 64 * 1024)
         } else {
-            self.expand(input)
+            let stripped = strip_inline_definitions(&strip_comments(input));
+            if self.defs.is_empty() && fb_defs.is_none_or(HashMap::is_empty) {
+                return stripped;
+            }
+            expand_with_limit(&stripped, &self.defs, fb_defs, 0, 12, 64 * 1024)
         }
     }
 
@@ -505,6 +524,7 @@ fn substitute_args(body: &str, args: &[String]) -> String {
 fn expand_with_limit(
     input: &str,
     defs: &HashMap<String, MacroDef>,
+    fallback: Option<&HashMap<String, MacroDef>>,
     depth: usize,
     max_depth: usize,
     max_len: usize,
@@ -523,7 +543,7 @@ fn expand_with_limit(
         }
         if bytes[i] == b'\\' {
             if let Some((cmd, after_cmd)) = read_command_name(input, i + 1) {
-                if let Some(def) = defs.get(cmd) {
+                if let Some(def) = defs.get(cmd).or_else(|| fallback.and_then(|fb| fb.get(cmd))) {
                     let mut pos = after_cmd;
                     let mut args = Vec::with_capacity(def.num_args);
                     let mut ok = true;
@@ -553,8 +573,14 @@ fn expand_with_limit(
 
                     if ok {
                         let replaced = substitute_args(&def.body, &args);
-                        let expanded =
-                            expand_with_limit(&replaced, defs, depth + 1, max_depth, max_len);
+                        let expanded = expand_with_limit(
+                            &replaced,
+                            defs,
+                            fallback,
+                            depth + 1,
+                            max_depth,
+                            max_len,
+                        );
                         // Ensure a space separates a trailing alphabetic command from an immediately following letter.
                         if expanded.ends_with(|c: char| c.is_ascii_alphabetic())
                             && expanded.rfind('\\').is_some_and(|bs| {

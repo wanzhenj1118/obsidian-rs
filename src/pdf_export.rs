@@ -356,7 +356,7 @@ mod mac_pdf {
         fn CTFontCreateWithGraphicsFont(
             graphics_font: CGFontRef,
             size: f64,
-            matrix: *const CGAffineTransform,
+            matrix: *const c_void,
             attributes: *const c_void,
         ) -> CTFontRef;
         fn CTFontCreateCopyWithSymbolicTraits(
@@ -587,7 +587,7 @@ mod mac_pdf {
         display: bool,
         ink: Color32,
     ) -> Result<MathVector, String> {
-        let expanded = macros.expand_formula(tex);
+        let expanded = crate::math_symbols::expand_formula(macros, tex);
         let nodes = parse_tex(&expanded).map_err(|e| format!("{e:?}"))?;
         let opts = LayoutOptions::default()
             .with_style(if display {
@@ -1272,6 +1272,30 @@ mod mac_pdf {
                                 }
                             }
                             if !drawn {
+                                let prefer_bold = matches!(
+                                    font_id,
+                                    FontId::MainBold
+                                        | FontId::MainBoldItalic
+                                        | FontId::MathBoldItalic
+                                        | FontId::FrakturBold
+                                        | FontId::SansSerifBold
+                                );
+                                drawn = crate::math_symbols::draw_stix_fallback_glyph(
+                                    self.ctx,
+                                    ch,
+                                    glyph_em,
+                                    prefer_bold,
+                                    px,
+                                    py_cg,
+                                    (
+                                        color.r as f64,
+                                        color.g as f64,
+                                        color.b as f64,
+                                        color.a as f64,
+                                    ),
+                                );
+                            }
+                            if !drawn {
                                 // System CoreText fallback for CJK / rare Unicode / emoji in `\text{...}`.
                                 let base =
                                     self.math_fonts.fallback_base_font(glyph_em, prefer_serif);
@@ -1603,6 +1627,7 @@ mod mac_pdf {
                              italic: bool,
                              mono: bool,
                              strike: bool,
+                             highlight: bool,
                              color: Color32,
                              link: Option<String>| {
                 if s.is_empty() {
@@ -1623,6 +1648,7 @@ mod mac_pdf {
                                 italic,
                                 mono,
                                 strike,
+                                highlight,
                                 color,
                                 link: link.clone(),
                             });
@@ -1637,6 +1663,7 @@ mod mac_pdf {
                             italic,
                             mono,
                             strike,
+                            highlight,
                             color,
                             link: link.clone(),
                         });
@@ -1651,6 +1678,7 @@ mod mac_pdf {
                                 italic,
                                 mono,
                                 strike,
+                                highlight,
                                 color,
                                 link: link.clone(),
                             });
@@ -1665,6 +1693,7 @@ mod mac_pdf {
                             italic,
                             mono,
                             strike,
+                            highlight,
                             color,
                             link: link.clone(),
                         });
@@ -1682,6 +1711,7 @@ mod mac_pdf {
                         italic,
                         mono,
                         strike,
+                        highlight,
                         color,
                         link,
                     });
@@ -1698,32 +1728,54 @@ mod mac_pdf {
                         false,
                         false,
                         false,
+                        false,
                         base_color,
                         None,
                     );
                 }
                 match sp.kind {
                     InlineSpanKind::Bold { inner_start, inner_end } => {
-                        push_text(&mut items, &text[inner_start..inner_end], true, false, false, false, base_color, None);
+                        push_text(&mut items, &text[inner_start..inner_end], true, false, false, false, false, base_color, None);
                     }
                     InlineSpanKind::Italic { inner_start, inner_end } => {
-                        push_text(&mut items, &text[inner_start..inner_end], base_bold, true, false, false, base_color, None);
+                        push_text(&mut items, &text[inner_start..inner_end], base_bold, true, false, false, false, base_color, None);
                     }
                     InlineSpanKind::BoldItalic { inner_start, inner_end } => {
-                        push_text(&mut items, &text[inner_start..inner_end], true, true, false, false, base_color, None);
+                        push_text(&mut items, &text[inner_start..inner_end], true, true, false, false, false, base_color, None);
                     }
                     InlineSpanKind::Strikethrough { inner_start, inner_end } => {
-                        push_text(&mut items, &text[inner_start..inner_end], base_bold, false, false, true, self.palette.text_muted, None);
+                        push_text(&mut items, &text[inner_start..inner_end], base_bold, false, false, true, false, self.palette.text_muted, None);
+                    }
+                    InlineSpanKind::Highlight { inner_start, inner_end } => {
+                        push_text(&mut items, &text[inner_start..inner_end], base_bold, false, false, false, true, base_color, None);
+                    }
+                    InlineSpanKind::Comment { .. } => {}
+                    InlineSpanKind::FootnoteRef { label, .. } => {
+                        let fs = size * 0.72;
+                        let tag = format!("[{label}]");
+                        let w = self.measure_text(&tag, fs, true, false, false);
+                        items.push(InlineItem::Text {
+                            text: tag,
+                            w,
+                            size: fs,
+                            bold: true,
+                            italic: false,
+                            mono: false,
+                            strike: false,
+                            highlight: false,
+                            color: self.palette.accent,
+                            link: Some(format!("#fn-{label}")),
+                        });
                     }
                     InlineSpanKind::Code { inner_start, inner_end } => {
-                        push_text(&mut items, &text[inner_start..inner_end], false, false, true, false, self.palette.inline_code, None);
+                        push_text(&mut items, &text[inner_start..inner_end], false, false, true, false, false, self.palette.inline_code, None);
                     }
                     InlineSpanKind::Link { label_start, label_end, url } => {
-                        push_text(&mut items, &text[label_start..label_end], base_bold, false, false, false, self.palette.link, Some(url));
+                        push_text(&mut items, &text[label_start..label_end], base_bold, false, false, false, false, self.palette.link, Some(url));
                     }
                     InlineSpanKind::WikiLink { target, display_start, display_end } => {
                         let link_opt = target.starts_with('#').then_some(target);
-                        push_text(&mut items, &text[display_start..display_end], base_bold, false, false, false, self.palette.link, link_opt);
+                        push_text(&mut items, &text[display_start..display_end], base_bold, false, false, false, false, self.palette.link, link_opt);
                     }
                     InlineSpanKind::Image { alt_start, alt_end, target, .. } => {
                         let label = if alt_end > alt_start {
@@ -1731,21 +1783,21 @@ mod mac_pdf {
                         } else {
                             format!("[{target}]")
                         };
-                        push_text(&mut items, &label, false, true, false, false, self.palette.text_secondary, None);
+                        push_text(&mut items, &label, false, true, false, false, false, self.palette.text_secondary, None);
                     }
                     InlineSpanKind::Math { inner_start, inner_end } => {
                         let tex = text[inner_start..inner_end].trim();
                         if let Ok(r) = render_math_vector(tex, self.macros, size * 1.02, false, base_color) {
                             items.push(InlineItem::Math(r));
                         } else {
-                            push_text(&mut items, &format!("${tex}$"), false, false, true, false, self.palette.danger, None);
+                            push_text(&mut items, &format!("${tex}$"), false, false, true, false, false, self.palette.danger, None);
                         }
                     }
                 }
                 cur = sp.end;
             }
             if cur < text.len() {
-                push_text(&mut items, &text[cur..], base_bold, false, false, false, base_color, None);
+                push_text(&mut items, &text[cur..], base_bold, false, false, false, false, base_color, None);
             }
             items
         }
@@ -1821,9 +1873,19 @@ mod mac_pdf {
                             italic,
                             mono,
                             strike,
+                            highlight,
                             color,
                             link,
                         } => {
+                            if *highlight {
+                                self.fill_rect(
+                                    cx,
+                                    baseline_y - size * 0.92,
+                                    *w,
+                                    size * 1.24,
+                                    Color32::from_rgba_unmultiplied(255, 224, 92, 128),
+                                );
+                            }
                             if *mono && !text.trim().is_empty() {
                                 self.fill_stroke_round_rect(
                                     cx - 1.2,
@@ -1886,6 +1948,25 @@ mod mac_pdf {
                 match &block.kind {
                     BlockKind::Empty => {
                         self.y += self.base_fs * 0.45;
+                    }
+                    BlockKind::Frontmatter { .. } => {
+                        // Omit YAML frontmatter metadata block from exported PDF body.
+                    }
+                    BlockKind::FootnoteDef { label, marker_len } => {
+                        let raw = doc.slice_string(block.byte_start, block.byte_end);
+                        let body = raw.get(*marker_len..).unwrap_or(&raw).trim();
+                        let fn_fs = (self.base_fs * 0.88).max(7.5);
+                        self.register_anchor(&format!("fn-{label}"), self.y);
+                        let prefix = format!("[{label}] ");
+                        let prefix_w = self.measure_text(&prefix, fn_fs, true, false, false);
+                        let items = self.tokenize_inline_items(body, fn_fs, false, self.palette.text_secondary);
+                        let lines = self.wrap_inline_items(items, (content_w - prefix_w).max(80.0), fn_fs);
+                        let first_h = lines.first().map(|l| l.ascent + l.descent + 3.5).unwrap_or(12.0);
+                        self.ensure_space(first_h + 2.0);
+                        let base_y = self.y + lines.first().map(|l| l.ascent).unwrap_or(fn_fs * 0.9);
+                        self.draw_text_run(self.margin_x, base_y, &prefix, fn_fs, self.palette.accent, true, false, false);
+                        self.draw_wrapped_lines(&lines, self.margin_x + prefix_w, (content_w - prefix_w).max(80.0), TableAlign::Left, 3.5, true);
+                        self.y += 1.5;
                     }
                     BlockKind::HorizontalRule => {
                         self.ensure_space(18.0);
@@ -1965,19 +2046,42 @@ mod mac_pdf {
                         self.draw_wrapped_lines(&lines, self.margin_x + 12.0, content_w - 18.0, TableAlign::Left, 4.0, false);
                         self.y = start_y + h + 4.0;
                     }
-                    BlockKind::ListItem { indent, marker_len, ordered } => {
+                    BlockKind::ListItem { indent, marker_len, ordered, task } => {
                         let raw = doc.slice_string(block.byte_start, block.byte_end);
                         let extra = (*indent as f64) * 7.5;
                         let x_marker = self.margin_x + extra + 4.0;
                         let x_text = self.margin_x + extra + 18.0;
                         let marker = raw.get(*indent..(*indent + *marker_len).min(raw.len())).unwrap_or("").trim();
                         let text = raw.get((*indent + *marker_len).min(raw.len())..).unwrap_or("");
-                        let items = self.tokenize_inline_items(text, self.base_fs, false, self.palette.text_primary);
+                        let item_color = if task == &Some(true) {
+                            self.palette.text_muted
+                        } else {
+                            self.palette.text_primary
+                        };
+                        let items = self.tokenize_inline_items(text, self.base_fs, false, item_color);
                         let lines = self.wrap_inline_items(items, (content_w - extra - 18.0).max(80.0), self.base_fs);
                         let first_h = lines.first().map(|l| l.ascent + l.descent + 4.5).unwrap_or(14.0);
                         self.ensure_space(first_h + 2.0);
                         let base_y = self.y + lines.first().map(|l| l.ascent).unwrap_or(self.base_fs * 0.9);
-                        if *ordered {
+                        if let Some(checked) = task {
+                            let sz = self.base_fs * 0.82;
+                            let bx = x_marker;
+                            let by = base_y - sz * 0.88;
+                            self.fill_stroke_round_rect(
+                                bx,
+                                by,
+                                sz,
+                                sz,
+                                1.8,
+                                if *checked { Some(self.palette.accent) } else { None },
+                                Some((if *checked { self.palette.accent } else { self.palette.text_muted }, 0.8)),
+                                false,
+                            );
+                            if *checked {
+                                self.stroke_line(bx + sz * 0.22, by + sz * 0.52, bx + sz * 0.44, by + sz * 0.74, Color32::WHITE, 1.1, false);
+                                self.stroke_line(bx + sz * 0.44, by + sz * 0.74, bx + sz * 0.80, by + sz * 0.28, Color32::WHITE, 1.1, false);
+                            }
+                        } else if *ordered {
                             self.draw_text_run(x_marker, base_y, marker, self.base_fs * 0.95, self.palette.text_secondary, false, false, false);
                         } else {
                             self.draw_text_run(x_marker + 2.0, base_y, "•", self.base_fs, self.palette.text_secondary, true, false, false);
@@ -2413,11 +2517,16 @@ mod mac_pdf {
                         pre_wrapped.push((CalloutRenderItem::Lines(lines), h + 1.5));
                         total_body_h += h + 1.5;
                     }
-                    CalloutBodyItem::ListItem { ordered, marker, text } => {
-                        let items = self.tokenize_inline_items(text, self.base_fs * 0.96, false, self.palette.text_primary);
+                    CalloutBodyItem::ListItem { ordered, marker, text, task } => {
+                        let items = self.tokenize_inline_items(
+                            text,
+                            self.base_fs * 0.96,
+                            false,
+                            if *task == Some(true) { self.palette.text_muted } else { self.palette.text_primary },
+                        );
                         let lines = self.wrap_inline_items(items, (inner_w - 14.0).max(40.0), self.base_fs * 0.96);
                         let h: f64 = lines.iter().map(|l| l.ascent + l.descent + 4.0).sum();
-                        pre_wrapped.push((CalloutRenderItem::List { ordered: *ordered, marker: marker.clone(), lines }, h + 1.5));
+                        pre_wrapped.push((CalloutRenderItem::List { ordered: *ordered, marker: marker.clone(), lines, task: *task }, h + 1.5));
                         total_body_h += h + 1.5;
                     }
                     CalloutBodyItem::MathBlock(tex) => {
@@ -2488,9 +2597,26 @@ mod mac_pdf {
                         self.draw_wrapped_lines(&lines, inner_x, inner_w, TableAlign::Left, 4.0, false);
                         self.y += 1.5;
                     }
-                    CalloutRenderItem::List { ordered, marker, lines } => {
+                    CalloutRenderItem::List { ordered, marker, lines, task } => {
                         let base_y = self.y + lines.first().map(|l| l.ascent).unwrap_or(self.base_fs * 0.85);
-                        if ordered {
+                        if let Some(checked) = task {
+                            let sz = self.base_fs * 0.78;
+                            let by = base_y - sz * 0.88;
+                            self.fill_stroke_round_rect(
+                                inner_x,
+                                by,
+                                sz,
+                                sz,
+                                1.6,
+                                if checked { Some(style.accent) } else { None },
+                                Some((if checked { style.accent } else { self.palette.text_muted }, 0.8)),
+                                false,
+                            );
+                            if checked {
+                                self.stroke_line(inner_x + sz * 0.22, by + sz * 0.52, inner_x + sz * 0.44, by + sz * 0.74, Color32::WHITE, 1.0, false);
+                                self.stroke_line(inner_x + sz * 0.44, by + sz * 0.74, inner_x + sz * 0.80, by + sz * 0.28, Color32::WHITE, 1.0, false);
+                            }
+                        } else if ordered {
                             self.draw_text_run(inner_x, base_y, &marker, self.base_fs * 0.90, style.accent, true, false, false);
                         } else {
                             self.draw_text_run(inner_x + 2.0, base_y, "•", self.base_fs * 0.95, style.accent, true, false, false);
@@ -2659,6 +2785,7 @@ mod mac_pdf {
             italic: bool,
             mono: bool,
             strike: bool,
+            highlight: bool,
             color: Color32,
             link: Option<String>,
         },
@@ -2712,6 +2839,7 @@ mod mac_pdf {
             ordered: bool,
             marker: String,
             lines: Vec<WrappedLine>,
+            task: Option<bool>,
         },
         Math(MathVector),
         Code {

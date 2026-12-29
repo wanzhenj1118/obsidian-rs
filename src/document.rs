@@ -42,6 +42,19 @@ pub enum InlineSpanKind {
         inner_start: usize,
         inner_end: usize,
     },
+    Highlight {
+        inner_start: usize,
+        inner_end: usize,
+    },
+    Comment {
+        inner_start: usize,
+        inner_end: usize,
+    },
+    FootnoteRef {
+        label: String,
+        inner_start: usize,
+        inner_end: usize,
+    },
     Link {
         label_start: usize,
         label_end: usize,
@@ -72,6 +85,10 @@ pub struct InlineSpan {
 #[derive(Debug, Clone, PartialEq)]
 pub enum BlockKind {
     Empty,
+    Frontmatter {
+        entries: Vec<(String, String)>,
+        closed: bool,
+    },
     Heading {
         level: u8,
         marker_len: usize, // length of "### "
@@ -109,6 +126,11 @@ pub enum BlockKind {
         indent: usize,
         marker_len: usize,
         ordered: bool,
+        task: Option<bool>,
+    },
+    FootnoteDef {
+        label: String,
+        marker_len: usize,
     },
     HorizontalRule,
     Paragraph,
@@ -167,6 +189,7 @@ pub struct Document {
     pub last_saved_hash: u64,
     pub last_parse_ms: f32,
     pub last_reparsed_blocks: usize,
+    pub last_edit_at: Option<Instant>,
     pub doc_macros: crate::macros::MacroRegistry,
     macros_dirty: bool,
 }
@@ -188,6 +211,7 @@ impl Document {
             last_saved_hash: h,
             last_parse_ms: 0.0,
             last_reparsed_blocks: 0,
+            last_edit_at: None,
             doc_macros: crate::macros::MacroRegistry::new(),
             macros_dirty: true,
         };
@@ -202,6 +226,7 @@ impl Document {
 
     pub fn mark_saved(&mut self) {
         self.last_saved_hash = self.content_hash;
+        self.last_edit_at = None;
     }
 
     pub fn len_bytes(&self) -> usize {
@@ -230,6 +255,7 @@ impl Document {
             .map(|a| clamp_char_boundary(&self.rope, a));
         self.content_hash = new_hash;
         self.last_saved_hash = new_hash;
+        self.last_edit_at = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.macros_dirty = true;
@@ -466,6 +492,267 @@ impl Document {
         }
     }
 
+    pub fn char_before_cursor(&self) -> Option<char> {
+        let b = clamp_char_boundary(&self.rope, self.cursor_byte);
+        if b == 0 {
+            return None;
+        }
+        let ch_idx = self.rope.byte_to_char(b);
+        Some(self.rope.char(ch_idx - 1))
+    }
+
+    pub fn char_after_cursor(&self) -> Option<char> {
+        let b = clamp_char_boundary(&self.rope, self.cursor_byte);
+        if b >= self.rope.len_bytes() {
+            return None;
+        }
+        let ch_idx = self.rope.byte_to_char(b);
+        Some(self.rope.char(ch_idx))
+    }
+
+    pub fn is_cursor_in_code_block(&self) -> bool {
+        let bi = self.block_index_at_byte(self.cursor_byte);
+        matches!(
+            self.blocks.get(bi).map(|b| &b.kind),
+            Some(BlockKind::CodeBlock { .. })
+        )
+    }
+
+    pub fn is_cursor_in_math(&self) -> bool {
+        let bi = self.block_index_at_byte(self.cursor_byte);
+        let Some(block) = self.blocks.get(bi) else {
+            return false;
+        };
+        if matches!(block.kind, BlockKind::MathBlock { .. }) {
+            return true;
+        }
+        let rel = self.cursor_byte.saturating_sub(block.byte_start);
+        block.inlines.iter().any(|sp| {
+            matches!(sp.kind, InlineSpanKind::Math { .. }) && rel > sp.start && rel < sp.end
+        })
+    }
+
+    pub fn replace_range(&mut self, byte_start: usize, byte_end: usize, new_text: &str) {
+        let s = clamp_char_boundary(&self.rope, byte_start);
+        let e = clamp_char_boundary(&self.rope, byte_end).max(s);
+        let cursor_after = s + new_text.len();
+        self.apply_edit(s, e, new_text, cursor_after, CoalesceKind::None, true);
+    }
+
+    pub fn replace_all_matches(
+        &mut self,
+        query: &str,
+        replacement: &str,
+        case_sensitive: bool,
+    ) -> usize {
+        if query.is_empty() {
+            return 0;
+        }
+        let full = self.full_text();
+        let hits = crate::vault_index::find_all_in_text(&full, query, case_sensitive);
+        if hits.is_empty() {
+            return 0;
+        }
+        let first_s = hits[0].0;
+        let last_e = hits[hits.len() - 1].1;
+        let mut out = String::with_capacity((last_e - first_s) + hits.len() * replacement.len());
+        let mut cur = first_s;
+        for (s, e) in &hits {
+            out.push_str(&full[cur..*s]);
+            out.push_str(replacement);
+            cur = *e;
+        }
+        let cursor_after = first_s + out.len();
+        self.apply_edit(first_s, last_e, &out, cursor_after, CoalesceKind::None, true);
+        hits.len()
+    }
+
+    /// Replace full text via an undoable edit while keeping the cursor safely clamped.
+    pub fn rewrite_buffer_preserve_cursor(&mut self, new_text: &str) {
+        let old_len = self.len_bytes();
+        let cur = self.cursor_byte.min(new_text.len());
+        self.apply_edit(0, old_len, new_text, cur, CoalesceKind::None, true);
+        self.cursor_byte = clamp_char_boundary(&self.rope, self.cursor_byte);
+        self.selection_anchor = None;
+    }
+
+    /// Toggle `- [ ] ` ↔ `- [x] ` on a task list block without disturbing cursor if elsewhere.
+    pub fn toggle_task_item(&mut self, block_byte_start: usize) -> bool {
+        let line_idx = self
+            .rope
+            .byte_to_line(clamp_char_boundary(&self.rope, block_byte_start));
+        let (line_start, _line_end, _) = line_byte_bounds(&self.rope, line_idx);
+        let line = line_content_no_nl(&self.rope, line_idx);
+        let Some((indent, _marker_len, false, Some(checked))) = parse_list_prefix(&line) else {
+            return false;
+        };
+        // "- [ ] " -> checkbox char is at indent + 3
+        let check_rel = indent + 3;
+        if check_rel >= line.len() {
+            return false;
+        }
+        let abs_s = line_start + check_rel;
+        let abs_e = abs_s + 1;
+        let new_ch = if checked { " " } else { "x" };
+        let keep_cursor = self.cursor_byte;
+        self.apply_edit(abs_s, abs_e, new_ch, keep_cursor, CoalesceKind::None, true);
+        true
+    }
+
+    /// Smart pair backspace: delete matching empty pair `(|)`, `[|]`, `{|}`, `"|"`, `'|'`, `` `|` ``, `$|$`.
+    pub fn delete_pair_at_cursor(&mut self) -> bool {
+        if self.selection_range().is_some() {
+            return false;
+        }
+        let prev = self.char_before_cursor();
+        let next = self.char_after_cursor();
+        let is_pair = matches!(
+            (prev, next),
+            (Some('('), Some(')'))
+                | (Some('['), Some(']'))
+                | (Some('{'), Some('}'))
+                | (Some('"'), Some('"'))
+                | (Some('\''), Some('\''))
+                | (Some('`'), Some('`'))
+                | (Some('$'), Some('$'))
+        );
+        if !is_pair {
+            return false;
+        }
+        let cur = self.cursor_byte;
+        let prev_b = self.prev_char_pos(cur);
+        // Avoid treating escaped opener like `\(` as an auto-pair.
+        if prev_b > 0 && self.rope.char(self.rope.byte_to_char(prev_b) - 1) == '\\' {
+            return false;
+        }
+        let next_b = self.next_char_pos(cur);
+        self.apply_edit(prev_b, next_b, "", prev_b, CoalesceKind::None, true);
+        true
+    }
+
+    /// Indent or dedent selected lines (or current list item line) by 2 spaces.
+    /// Returns true if handled as a block indent/dedent; false if caller should insert plain spaces.
+    pub fn indent_selection_or_line(&mut self, dedent: bool) -> bool {
+        let sel = self.selection_range();
+        let (start_line, end_line) = if let Some((s, e)) = sel {
+            let sl = self.rope.byte_to_line(s);
+            let el_raw = self.rope.byte_to_line(e);
+            let el_start = self.rope.line_to_byte(el_raw);
+            let el = if e == el_start && el_raw > sl {
+                el_raw - 1
+            } else {
+                el_raw
+            };
+            (sl, el)
+        } else {
+            let l = self.rope.byte_to_line(self.cursor_byte);
+            let text = line_content_no_nl(&self.rope, l);
+            let is_list = parse_list_prefix(&text).is_some();
+            if !dedent && !is_list {
+                return false;
+            }
+            (l, l)
+        };
+
+        let is_multiline = end_line > start_line;
+        if !dedent && !is_multiline {
+            let l_text = line_content_no_nl(&self.rope, start_line);
+            if parse_list_prefix(&l_text).is_none() {
+                return false;
+            }
+        }
+
+        let region_start = self.rope.line_to_byte(start_line);
+        let (_, region_end, _) = line_byte_bounds(&self.rope, end_line);
+        let region_text = self.rope.byte_slice(region_start..region_end).to_string();
+        let mut new_lines = Vec::new();
+        let mut first_delta: isize = 0;
+        let mut total_delta: isize = 0;
+
+        for (idx, line) in region_text.split('\n').enumerate() {
+            let (updated, delta) = if dedent {
+                if let Some(rest) = line.strip_prefix("  ") {
+                    (rest.to_string(), -2isize)
+                } else if let Some(rest) = line.strip_prefix('\t') {
+                    (rest.to_string(), -1isize)
+                } else if let Some(rest) = line.strip_prefix(' ') {
+                    (rest.to_string(), -1isize)
+                } else {
+                    (line.to_string(), 0isize)
+                }
+            } else {
+                (format!("  {line}"), 2isize)
+            };
+            if idx == 0 {
+                first_delta = delta;
+            }
+            total_delta += delta;
+            new_lines.push(updated);
+        }
+
+        if total_delta == 0 {
+            return true;
+        }
+        let replacement = new_lines.join("\n");
+        let new_cursor = if sel.is_some() {
+            (self.cursor_byte as isize + if self.cursor_byte >= region_end { total_delta } else if self.cursor_byte > region_start { first_delta } else { 0 })
+                .max(region_start as isize) as usize
+        } else {
+            (self.cursor_byte as isize + first_delta).max(region_start as isize) as usize
+        };
+        let new_anchor = sel.map(|_| {
+            let anc = self.selection_anchor.unwrap_or(self.cursor_byte);
+            (anc as isize + if anc >= region_end { total_delta } else if anc > region_start { first_delta } else { 0 })
+                .max(region_start as isize) as usize
+        });
+
+        self.apply_edit(
+            region_start,
+            region_end,
+            &replacement,
+            new_cursor.min(region_start + replacement.len()),
+            CoalesceKind::None,
+            true,
+        );
+        self.selection_anchor = new_anchor.map(|a| clamp_char_boundary(&self.rope, a));
+        true
+    }
+
+    pub fn find_footnote_def_byte(&self, label: &str) -> Option<usize> {
+        let needle = label.trim().to_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        self.blocks.iter().find_map(|b| match &b.kind {
+            BlockKind::FootnoteDef { label: def_lbl, .. }
+                if def_lbl.to_lowercase() == needle =>
+            {
+                Some(b.byte_start)
+            }
+            _ => None,
+        })
+    }
+
+    pub fn find_footnote_ref_byte(&self, label: &str) -> Option<usize> {
+        let needle = label.trim().to_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        for b in &self.blocks {
+            if matches!(b.kind, BlockKind::FootnoteDef { .. }) {
+                continue;
+            }
+            for sp in &b.inlines {
+                if let InlineSpanKind::FootnoteRef { label: r_lbl, .. } = &sp.kind {
+                    if r_lbl.to_lowercase() == needle {
+                        return Some(b.byte_start + sp.start);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn prev_char_pos(&self, byte_pos: usize) -> usize {
         if byte_pos == 0 {
             return 0;
@@ -550,6 +837,7 @@ impl Document {
         let now = Instant::now();
 
         self.apply_edit_raw(byte_start, byte_end, new_text, cursor_after);
+        self.last_edit_at = Some(now);
 
         if record_undo {
             let merged = if let Some(last) = self.undo_stack.last_mut() {
@@ -699,7 +987,8 @@ impl Document {
             let block_byte_start = block.byte_start;
             let is_delimited = matches!(
                 block.kind,
-                BlockKind::MathBlock { .. }
+                BlockKind::Frontmatter { .. }
+                    | BlockKind::MathBlock { .. }
                     | BlockKind::CodeBlock { .. }
                     | BlockKind::Table { .. }
                     | BlockKind::Callout { .. }
@@ -855,68 +1144,77 @@ fn parse_block_at(rope: &Rope, start_line: usize) -> Block {
         };
     }
 
+    // 1b. YAML Frontmatter (`---\n...\n---` strictly at line 0)
+    if start_line == 0 {
+        if let Some(fm_block) = try_parse_frontmatter(rope) {
+            return fm_block;
+        }
+    }
+
     // 2. Display math block `$$...$$`
     if let Some(after_open) = trimmed.strip_prefix("$$") {
-        // Single-line `$$...$$`
+        // Single-line `$$...$$` (only when nothing non-whitespace follows the closing `$$`)
         if let Some(end_idx) = find_closing_double_dollar(after_open) {
-            let tex = after_open[..end_idx].trim().to_string();
+            if after_open[end_idx + 2..].trim().is_empty() {
+                let tex = after_open[..end_idx].trim().to_string();
+                return Block {
+                    start_line,
+                    end_line: start_line + 1,
+                    byte_start,
+                    byte_end: line_byte_end,
+                    raw_end: line_raw_end,
+                    hash: hash_str(&line),
+                    kind: BlockKind::MathBlock { tex, closed: true },
+                    inlines: Vec::new(),
+                };
+            }
+        } else {
+            // Multi-line `$$\n...\n$$`
+            let mut tex = String::new();
+            if !after_open.trim().is_empty() {
+                tex.push_str(after_open.trim_start());
+                tex.push('\n');
+            }
+            let mut cur = start_line + 1;
+            let mut closed = false;
+            let mut end_byte = line_byte_end;
+            let mut raw_end = line_raw_end;
+
+            while cur < total_lines {
+                let (_, cb_end, cr_end) = line_byte_bounds(rope, cur);
+                let l = line_content_no_nl(rope, cur);
+                end_byte = cb_end;
+                raw_end = cr_end;
+                if let Some(close_pos) = find_closing_double_dollar(&l) {
+                    let before = l[..close_pos].trim_end();
+                    if !before.is_empty() {
+                        tex.push_str(before);
+                    }
+                    cur += 1;
+                    closed = true;
+                    break;
+                } else {
+                    tex.push_str(&l);
+                    tex.push('\n');
+                    cur += 1;
+                }
+            }
+
+            let full = rope.byte_slice(byte_start..end_byte).to_string();
             return Block {
                 start_line,
-                end_line: start_line + 1,
+                end_line: cur,
                 byte_start,
-                byte_end: line_byte_end,
-                raw_end: line_raw_end,
-                hash: hash_str(&line),
-                kind: BlockKind::MathBlock { tex, closed: true },
+                byte_end: end_byte,
+                raw_end,
+                hash: hash_str(&full),
+                kind: BlockKind::MathBlock {
+                    tex: tex.trim().to_string(),
+                    closed,
+                },
                 inlines: Vec::new(),
             };
         }
-
-        // Multi-line `$$\n...\n$$`
-        let mut tex = String::new();
-        if !after_open.trim().is_empty() {
-            tex.push_str(after_open.trim_start());
-            tex.push('\n');
-        }
-        let mut cur = start_line + 1;
-        let mut closed = false;
-        let mut end_byte = line_byte_end;
-        let mut raw_end = line_raw_end;
-
-        while cur < total_lines {
-            let (_, cb_end, cr_end) = line_byte_bounds(rope, cur);
-            let l = line_content_no_nl(rope, cur);
-            end_byte = cb_end;
-            raw_end = cr_end;
-            if let Some(close_pos) = find_closing_double_dollar(&l) {
-                let before = l[..close_pos].trim_end();
-                if !before.is_empty() {
-                    tex.push_str(before);
-                }
-                cur += 1;
-                closed = true;
-                break;
-            } else {
-                tex.push_str(&l);
-                tex.push('\n');
-                cur += 1;
-            }
-        }
-
-        let full = rope.byte_slice(byte_start..end_byte).to_string();
-        return Block {
-            start_line,
-            end_line: cur,
-            byte_start,
-            byte_end: end_byte,
-            raw_end,
-            hash: hash_str(&full),
-            kind: BlockKind::MathBlock {
-                tex: tex.trim().to_string(),
-                closed,
-            },
-            inlines: Vec::new(),
-        };
     }
 
     // 3. Fenced code block ```...```
@@ -1010,8 +1308,23 @@ fn parse_block_at(rope: &Rope, start_line: usize) -> Block {
         };
     }
 
-    // 7. List item
-    if let Some((indent, marker_len, ordered)) = parse_list_prefix(&line) {
+    // 6c. Footnote definition (`[^label]: content`)
+    if let Some((label, marker_len)) = parse_footnote_def_prefix(&line) {
+        let inlines = parse_inlines(&line, marker_len);
+        return Block {
+            start_line,
+            end_line: start_line + 1,
+            byte_start,
+            byte_end: line_byte_end,
+            raw_end: line_raw_end,
+            hash: hash_str(&line),
+            kind: BlockKind::FootnoteDef { label, marker_len },
+            inlines,
+        };
+    }
+
+    // 7. List item (including task list `- [ ] ` / `- [x] `)
+    if let Some((indent, marker_len, ordered, task)) = parse_list_prefix(&line) {
         let inlines = parse_inlines(&line, indent + marker_len);
         return Block {
             start_line,
@@ -1024,6 +1337,7 @@ fn parse_block_at(rope: &Rope, start_line: usize) -> Block {
                 indent,
                 marker_len,
                 ordered,
+                task,
             },
             inlines,
         };
@@ -1231,7 +1545,12 @@ fn try_parse_callout(rope: &Rope, start_line: usize) -> Option<Block> {
 #[derive(Debug, Clone)]
 pub enum CalloutBodyItem {
     Paragraph(String),
-    ListItem { ordered: bool, marker: String, text: String },
+    ListItem {
+        ordered: bool,
+        marker: String,
+        text: String,
+        task: Option<bool>,
+    },
     MathBlock(String),
     CodeBlock { lang: String, code: String },
     Spacer,
@@ -1262,7 +1581,12 @@ pub fn parse_callout_body_lines(lines: &[String]) -> Vec<CalloutBodyItem> {
         }
         if let Some(after) = t.strip_prefix("$$") {
             if let Some(close) = find_closing_double_dollar(after) {
-                items.push(CalloutBodyItem::MathBlock(after[..close].trim().to_string()));
+                if after[close + 2..].trim().is_empty() {
+                    items.push(CalloutBodyItem::MathBlock(after[..close].trim().to_string()));
+                    i += 1;
+                    continue;
+                }
+                items.push(CalloutBodyItem::Paragraph(l.to_string()));
                 i += 1;
                 continue;
             }
@@ -1307,13 +1631,14 @@ pub fn parse_callout_body_lines(lines: &[String]) -> Vec<CalloutBodyItem> {
             });
             continue;
         }
-        if let Some((indent, marker_len, ordered)) = parse_list_prefix(l) {
+        if let Some((indent, marker_len, ordered, task)) = parse_list_prefix(l) {
             let marker = l[indent..indent + marker_len].trim().to_string();
             let text = l[indent + marker_len..].to_string();
             items.push(CalloutBodyItem::ListItem {
                 ordered,
                 marker,
                 text,
+                task,
             });
             i += 1;
             continue;
@@ -1372,7 +1697,7 @@ fn parse_heading_prefix(line: &str) -> Option<(u8, usize)> {
     }
 }
 
-fn parse_quote_prefix(line: &str) -> Option<usize> {
+pub(crate) fn parse_quote_prefix(line: &str) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() && bytes[i] == b' ' && i < 3 {
@@ -1389,7 +1714,105 @@ fn parse_quote_prefix(line: &str) -> Option<usize> {
     }
 }
 
-fn parse_list_prefix(line: &str) -> Option<(usize, usize, bool)> {
+fn try_parse_frontmatter(rope: &Rope) -> Option<Block> {
+    let total_lines = rope.len_lines();
+    if total_lines < 2 {
+        return None;
+    }
+    let first = line_content_no_nl(rope, 0);
+    if first.trim() != "---" {
+        return None;
+    }
+    let (byte_start, _, _) = line_byte_bounds(rope, 0);
+    let max_scan = total_lines.min(200);
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut saw_yaml_hint = false;
+    let mut cur = 1usize;
+    let mut cur_key: Option<String> = None;
+
+    while cur < max_scan {
+        let l = line_content_no_nl(rope, cur);
+        let t = l.trim();
+        if t == "---" || t == "..." {
+            if entries.is_empty() && !saw_yaml_hint && cur > 1 {
+                return None;
+            }
+            let (_, end_byte, raw_end) = line_byte_bounds(rope, cur);
+            let full = rope.byte_slice(byte_start..end_byte).to_string();
+            return Some(Block {
+                start_line: 0,
+                end_line: cur + 1,
+                byte_start,
+                byte_end: end_byte,
+                raw_end,
+                hash: hash_str(&full),
+                kind: BlockKind::Frontmatter {
+                    entries,
+                    closed: true,
+                },
+                inlines: Vec::new(),
+            });
+        }
+        if t.is_empty() || t.starts_with('#') {
+            saw_yaml_hint = true;
+            cur += 1;
+            continue;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            let key = k.trim();
+            if !key.is_empty()
+                && !key.contains(' ')
+                && !l.starts_with(' ')
+                && !l.starts_with('\t')
+                && !l.starts_with('-')
+            {
+                saw_yaml_hint = true;
+                entries.push((key.to_string(), v.trim().to_string()));
+                cur_key = Some(key.to_string());
+                cur += 1;
+                continue;
+            }
+        }
+        if let Some(item) = t.strip_prefix("- ") {
+            if let Some(last_key) = &cur_key {
+                if let Some((k, v)) = entries.last_mut() {
+                    if k == last_key {
+                        if v.is_empty() {
+                            v.push_str(item.trim());
+                        } else {
+                            v.push_str(", ");
+                            v.push_str(item.trim());
+                        }
+                    }
+                }
+                saw_yaml_hint = true;
+                cur += 1;
+                continue;
+            }
+        }
+        // Not valid simple YAML frontmatter -> fall back to HorizontalRule.
+        return None;
+    }
+    None
+}
+
+fn parse_footnote_def_prefix(line: &str) -> Option<(String, usize)> {
+    let rest = line.strip_prefix("[^")?;
+    let close = rest.find("]:")?;
+    let label = &rest[..close];
+    if label.is_empty() || label.chars().any(|c| c.is_whitespace() || c == ']') {
+        return None;
+    }
+    let after_colon = &rest[close + 2..];
+    let ws = after_colon
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    let marker_len = 2 + close + 2 + ws;
+    Some((label.to_string(), marker_len))
+}
+
+pub(crate) fn parse_list_prefix(line: &str) -> Option<(usize, usize, bool, Option<bool>)> {
     let bytes = line.as_bytes();
     let mut indent = 0;
     while indent < bytes.len() && (bytes[indent] == b' ' || bytes[indent] == b'\t') {
@@ -1399,7 +1822,22 @@ fn parse_list_prefix(line: &str) -> Option<(usize, usize, bool)> {
         && matches!(bytes[indent], b'-' | b'*' | b'+')
         && bytes[indent + 1] == b' '
     {
-        return Some((indent, 2, false));
+        // Task list checkbox: "- [ ] ", "- [x] ", "- [X] "
+        if indent + 5 <= bytes.len()
+            && bytes[indent + 2] == b'['
+            && matches!(bytes[indent + 3], b' ' | b'x' | b'X')
+            && bytes[indent + 4] == b']'
+            && (indent + 5 == bytes.len() || bytes[indent + 5] == b' ')
+        {
+            let checked = bytes[indent + 3] != b' ';
+            let extra = if indent + 6 <= bytes.len() && bytes[indent + 5] == b' ' {
+                6
+            } else {
+                5
+            };
+            return Some((indent, extra, false, Some(checked)));
+        }
+        return Some((indent, 2, false, None));
     }
     // Ordered list: digits followed by ". " or ") "
     let mut j = indent;
@@ -1411,7 +1849,7 @@ fn parse_list_prefix(line: &str) -> Option<(usize, usize, bool)> {
         && matches!(bytes[j], b'.' | b')')
         && bytes[j + 1] == b' '
     {
-        return Some((indent, j + 2 - indent, true));
+        return Some((indent, j + 2 - indent, true, None));
     }
     None
 }
@@ -1443,8 +1881,36 @@ pub(crate) fn parse_inlines(line: &str, start_offset: usize) -> Vec<InlineSpan> 
                     continue;
                 }
             }
+            // `$$...$$` within a non-math block line (e.g. `设 $$x$$`, `- $$x$$`, `> $$x$$`),
+            // and never let the second `$` of a `$$` run masquerade as an inline `$...$` opener.
+            b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'$' => {
+                if i + 2 < bytes.len() && bytes[i + 2] == b'$' {
+                    while i < bytes.len() && bytes[i] == b'$' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if let Some(rel_close) = find_closing_double_dollar(&line[i + 2..]) {
+                    let inner_start = i + 2;
+                    let inner_end = inner_start + rel_close;
+                    if !line[inner_start..inner_end].trim().is_empty() {
+                        spans.push(InlineSpan {
+                            start: i,
+                            end: inner_end + 2,
+                            kind: InlineSpanKind::Math {
+                                inner_start,
+                                inner_end,
+                            },
+                        });
+                        i = inner_end + 2;
+                        continue;
+                    }
+                }
+                i += 2;
+                continue;
+            }
             // Inline math $...$
-            b'$' if (i + 1 >= bytes.len() || bytes[i + 1] != b'$') => {
+            b'$' => {
                 if let Some(inner_end) = find_inline_math_close(line, i + 1) {
                     let inner = &line[i + 1..inner_end];
                     // Avoid matching lone currency like "$10 and $20" where inner starts with space.
@@ -1481,6 +1947,39 @@ pub(crate) fn parse_inlines(line: &str, start_offset: usize) -> Vec<InlineSpan> 
                         i = inner_end + 2;
                         continue;
                     }
+                }
+            }
+            // Highlight ==...==
+            b'=' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => {
+                if let Some(inner_end) = find_closing_delim(line, i + 2, b"==") {
+                    let inner = &line[i + 2..inner_end];
+                    if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
+                        spans.push(InlineSpan {
+                            start: i,
+                            end: inner_end + 2,
+                            kind: InlineSpanKind::Highlight {
+                                inner_start: i + 2,
+                                inner_end,
+                            },
+                        });
+                        i = inner_end + 2;
+                        continue;
+                    }
+                }
+            }
+            // Obsidian inline comment %%...%%
+            b'%' if i + 1 < bytes.len() && bytes[i + 1] == b'%' => {
+                if let Some(inner_end) = find_closing_delim(line, i + 2, b"%%") {
+                    spans.push(InlineSpan {
+                        start: i,
+                        end: inner_end + 2,
+                        kind: InlineSpanKind::Comment {
+                            inner_start: i + 2,
+                            inner_end,
+                        },
+                    });
+                    i = inner_end + 2;
+                    continue;
                 }
             }
             // Bold+Italic ***...***
@@ -1649,6 +2148,29 @@ pub(crate) fn parse_inlines(line: &str, start_offset: usize) -> Vec<InlineSpan> 
                     });
                     i = end_idx;
                     continue;
+                }
+            }
+            // Footnote reference [^label]
+            b'[' if i + 1 < bytes.len() && bytes[i + 1] == b'^' => {
+                if let Some(rel) = line[i + 2..].find(']') {
+                    let inner_start = i + 2;
+                    let inner_end = inner_start + rel;
+                    let label = &line[inner_start..inner_end];
+                    if !label.is_empty()
+                        && !label.chars().any(|c| c.is_whitespace())
+                    {
+                        spans.push(InlineSpan {
+                            start: i,
+                            end: inner_end + 1,
+                            kind: InlineSpanKind::FootnoteRef {
+                                label: label.to_string(),
+                                inner_start,
+                                inner_end,
+                            },
+                        });
+                        i = inner_end + 1;
+                        continue;
+                    }
                 }
             }
             // WikiLink [[target]] or [[target|display]]
@@ -2329,5 +2851,49 @@ mod tests {
         assert_eq!(clamp_char_boundary(&doc.rope, doc.len_bytes() + 10), doc.len_bytes());
         assert_eq!(doc.line_col(yu_start + 1), (2, 7));
         assert_eq!(clamp_char_boundary(&Rope::new(), 5), 0);
+    }
+
+    #[test]
+    fn double_dollar_never_parses_as_dollar_wrapped_inline_math() {
+        // Non-standalone `$$x$$` parses as a single math span covering both `$$` delimiters
+        for line in ["设 $$x$$", "- $$x$$", "> $$x$$", "foo $$ x + 1 $$ bar"] {
+            let doc = Document::new(line);
+            assert_eq!(doc.blocks[0].inlines.len(), 1, "expected 1 span for `{line}`");
+            let sp = &doc.blocks[0].inlines[0];
+            assert!(matches!(sp.kind, InlineSpanKind::Math { .. }));
+            assert!(line[sp.start..sp.end].starts_with("$$"));
+            assert!(line[sp.start..sp.end].ends_with("$$"));
+        }
+
+        // Unclosed, empty, or 3+ `$` runs never let the second `$` open inline `$...$`
+        for line in ["foo $$x$", "foo $$$$", "foo $$$x$$$", "foo $$ $$"] {
+            let doc = Document::new(line);
+            assert!(
+                !doc.blocks[0]
+                    .inlines
+                    .iter()
+                    .any(|sp| matches!(sp.kind, InlineSpanKind::Math { .. })),
+                "unexpected math span in `{line}`: {:?}",
+                doc.blocks[0].inlines
+            );
+        }
+
+        // Leading `$$x$$` with trailing text does not silently swallow the trailing text
+        let doc = Document::new("$$x$$ bar");
+        assert!(matches!(doc.blocks[0].kind, BlockKind::Paragraph));
+        assert_eq!(doc.blocks[0].inlines.len(), 1);
+        assert_eq!(&doc.full_text()[doc.blocks[0].inlines[0].start..doc.blocks[0].inlines[0].end], "$$x$$");
+
+        // Callout body with trailing text after `$$x$$` stays a paragraph
+        let body = parse_callout_body_lines(&["$$x$$ extra".to_string()]);
+        assert_eq!(body.len(), 1);
+        assert!(matches!(body[0], CalloutBodyItem::Paragraph(_)));
+
+        // Standalone single-line `$$x$$` (with optional trailing spaces) remains a MathBlock
+        let doc = Document::new("$$x$$   ");
+        assert!(matches!(
+            doc.blocks[0].kind,
+            BlockKind::MathBlock { ref tex, closed: true } if tex == "x"
+        ));
     }
 }

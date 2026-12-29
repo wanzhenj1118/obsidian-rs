@@ -1,12 +1,15 @@
 mod app;
+mod clipboard;
 mod code_highlight;
 mod config;
 mod document;
 mod editor;
 mod file_tree;
 mod icons;
+mod link_rewrite;
 mod macros;
 mod math_renderer;
+mod math_symbols;
 mod media_renderer;
 mod mermaid;
 mod pdf_export;
