@@ -7,6 +7,7 @@ mod editor;
 mod file_tree;
 mod icons;
 mod link_rewrite;
+mod macos_ime;
 mod macos_open;
 mod macros;
 mod math_renderer;
@@ -39,6 +40,7 @@ fn main() -> eframe::Result<()> {
     // Install macOS NSApplicationDelegate open-URL handlers before eframe/winit
     // creates the event loop and calls setDelegate:/finishLaunching.
     macos_open::install();
+    macos_ime::install();
 
     let (cli_vaults, cli_files) = app::classify_cli_args(&args[1..]);
     let mut cli_vault_iter = cli_vaults.into_iter();

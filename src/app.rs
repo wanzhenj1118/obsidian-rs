@@ -347,6 +347,7 @@ impl ObsidianApp {
             );
         }
         crate::macos_open::set_egui_ctx(cc.egui_ctx.clone());
+        crate::macos_ime::set_egui_ctx(cc.egui_ctx.clone());
         let mut config = AppConfig::load();
         let theme_id = ThemeId::from_str_or_dark(&config.theme_id, config.dark_mode);
         config.theme_id = theme_id.as_str().to_string();
@@ -641,6 +642,10 @@ impl ObsidianApp {
                     }
                     if !win.close_confirmed {
                         win.render_ui(&child_ctx, ui);
+                        if child_ctx.input(|i| i.viewport().focused == Some(true)) {
+                            let ime_rect = child_ctx.output(|o| o.ime.as_ref().map(|ime| ime.cursor_rect));
+                            crate::macos_ime::sync_ime_rect(ime_rect);
+                        }
                     }
                     win.close_confirmed
                 };
@@ -5667,6 +5672,10 @@ impl eframe::App for ObsidianApp {
             }
             if !root.close_confirmed {
                 root.render_ui(&ctx, ui);
+                if ctx.input(|i| i.viewport().focused == Some(true)) {
+                    let ime_rect = ctx.output(|o| o.ime.as_ref().map(|ime| ime.cursor_rect));
+                    crate::macos_ime::sync_ime_rect(ime_rect);
+                }
             }
             if root.close_confirmed {
                 close_root_now = true;

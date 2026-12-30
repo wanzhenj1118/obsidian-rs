@@ -963,12 +963,11 @@ impl LivePreviewEditor {
                         let had_preedit = self.ime_preedit.is_some();
                         self.ime_preedit = None;
                         if !text.is_empty() && text != "\n" && text != "\r" {
-                            if !(extra.smart_pairing
-                                && !had_preedit
-                                && handle_smart_pairing_text(doc, &text))
-                            {
-                                doc.insert_text(&text);
-                            }
+                            insert_text_with_math_guard(
+                                doc,
+                                &text,
+                                extra.smart_pairing && !had_preedit,
+                            );
                         }
                     }
                     ImeEvent::DeleteSurrounding {
@@ -991,9 +990,7 @@ impl LivePreviewEditor {
                         && !text.is_empty()
                         && !text.chars().all(|c| c.is_control())
                     {
-                        if !(extra.smart_pairing && handle_smart_pairing_text(doc, &text)) {
-                            doc.insert_text(&text);
-                        }
+                        insert_text_with_math_guard(doc, &text, extra.smart_pairing);
                     }
                 }
                 Event::Copy => {
@@ -1016,7 +1013,7 @@ impl LivePreviewEditor {
                     {
                         // Finder copied an image file (`public.file-url`) alongside its filename.
                     } else {
-                        doc.insert_text(&text);
+                        insert_text_with_math_guard(doc, &text, false);
                     }
                 }
                 Event::PasteImage(image) => {
@@ -1252,7 +1249,11 @@ impl LivePreviewEditor {
                 }
             }
             Key::Delete => {
-                doc.delete_forward();
+                if alt {
+                    doc.delete_word_forward();
+                } else {
+                    doc.delete_forward();
+                }
             }
             _ => {}
         }
@@ -1501,8 +1502,7 @@ impl LivePreviewEditor {
                 });
                 self.ime_preedit = None;
                 let byte_pos = hit_test_visual_rows(visual_rows, pos, doc.len_bytes());
-                let start = doc.prev_word_boundary(byte_pos);
-                let end = doc.next_word_boundary(byte_pos);
+                let (start, end) = doc.word_range_at(byte_pos);
                 doc.selection_anchor = Some(start);
                 doc.cursor_byte = end;
                 doc.preferred_x = None;
@@ -4417,6 +4417,7 @@ impl LivePreviewEditor {
                 ascent: f32,
                 inner_start: usize,
                 inner_end: usize,
+                display_break: bool,
             },
             MathErr {
                 msg: String,
@@ -4479,6 +4480,14 @@ impl LivePreviewEditor {
                                 } else {
                                     1.0
                                 };
+                                let is_double_dollar =
+                                    line_text[span.start..span.end].starts_with("$$")
+                                        && line_text[span.start..span.end].ends_with("$$");
+                                let display_break = is_double_dollar
+                                    && (rendered.height_pt > font_size * 2.2
+                                        || inner_tex.contains(r"\\")
+                                        || inner_tex.contains(r"\begin{")
+                                        || inner_tex.contains(r"\ba"));
                                 segs.push(Seg {
                                     byte_start: abs_s,
                                     byte_end: abs_e,
@@ -4489,6 +4498,7 @@ impl LivePreviewEditor {
                                         ascent: rendered.ascent_pt * scale,
                                         inner_start: line_start + *inner_start,
                                         inner_end: line_start + *inner_end,
+                                        display_break,
                                     },
                                 });
                             }
@@ -5131,9 +5141,12 @@ impl LivePreviewEditor {
                     ascent,
                     inner_start,
                     inner_end,
+                    display_break,
                 } => {
                     let descent = (h - ascent).max(0.0);
-                    if x > x_start && x + w > x_start + max_width && !pending.is_empty() {
+                    let needs_wrap =
+                        display_break || (x > x_start && x + w > x_start + max_width);
+                    if needs_wrap && !pending.is_empty() {
                         let rh = flush_row(
                             &mut pending,
                             row_top,
@@ -5151,10 +5164,15 @@ impl LivePreviewEditor {
                         row_max_descent = font_size * 0.38;
                         current_row_byte_start = seg.byte_start;
                     }
+                    let piece_x = if display_break {
+                        x_start + (max_width - w).max(0.0) * 0.5
+                    } else {
+                        x
+                    };
                     row_max_ascent = row_max_ascent.max(ascent);
                     row_max_descent = row_max_descent.max(descent);
                     pending.push(PendingDraw {
-                        piece_x: x,
+                        piece_x,
                         w,
                         ascent,
                         byte_start: seg.byte_start,
@@ -5168,6 +5186,24 @@ impl LivePreviewEditor {
                     });
                     x += w;
                     current_row_byte_end = seg.byte_end;
+                    if display_break {
+                        let rh = flush_row(
+                            &mut pending,
+                            row_top,
+                            row_max_ascent,
+                            row_max_descent,
+                            current_row_byte_start,
+                            current_row_byte_end,
+                            visual_rows,
+                            cursor_rect_out,
+                        );
+                        row_top += rh;
+                        total_height += rh;
+                        x = x_start;
+                        row_max_ascent = text_baseline_from_top;
+                        row_max_descent = font_size * 0.38;
+                        current_row_byte_start = seg.byte_end;
+                    }
                 }
                 SegKind::MathErr {
                     msg,
@@ -5582,6 +5618,107 @@ fn try_split_display_math_enter(
     doc.replace_range(rep_start, line_end, &replacement);
     doc.set_cursor(mid, false);
     true
+}
+
+/// If the cursor is positioned after the closing `$$` of a standalone display math block
+/// (with only horizontal whitespace between `$$` and the end of that line) and the user
+/// begins entering non-whitespace text without pressing Enter first, return
+/// `(close_end, line_end, indent)` so callers can replace trailing whitespace with `\n{indent}`.
+fn auto_newline_after_display_math(doc: &Document, text: &str) -> Option<(usize, usize, String)> {
+    if doc.selection_range().is_some() {
+        return None;
+    }
+    if text.is_empty()
+        || text.starts_with('\n')
+        || text.starts_with('\r')
+        || text.trim().is_empty()
+    {
+        return None;
+    }
+    let bi = doc.block_index_at_byte(doc.cursor_byte);
+    let block = doc.blocks.get(bi)?;
+    let BlockKind::MathBlock { tex, closed: true } = &block.kind else {
+        return None;
+    };
+    if tex.trim().is_empty() {
+        return None;
+    }
+
+    let cur_line = doc.rope.byte_to_line(doc.cursor_byte);
+    let line_start = doc.rope.line_to_byte(cur_line);
+    let raw_line = doc.rope.line(cur_line).to_string();
+    let line_no_nl = raw_line.strip_suffix('\n').unwrap_or(&raw_line);
+    let line_end = line_start + line_no_nl.len();
+    if doc.cursor_byte > line_end {
+        return None;
+    }
+
+    let open_line_raw = doc.rope.line(block.start_line).to_string();
+    let open_line = open_line_raw.strip_suffix('\n').unwrap_or(&open_line_raw);
+    let indent: String = open_line
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+
+    let close_end_rel = if block.end_line == block.start_line + 1 {
+        if cur_line != block.start_line {
+            return None;
+        }
+        let open_rel = indent.len();
+        let after_open = line_no_nl.get(open_rel..)?.strip_prefix("$$")?;
+        let close_rel = crate::document::find_closing_double_dollar(after_open)?;
+        open_rel + 2 + close_rel + 2
+    } else {
+        if cur_line + 1 != block.end_line {
+            return None;
+        }
+        let close_rel = crate::document::find_closing_double_dollar(line_no_nl)?;
+        close_rel + 2
+    };
+
+    let close_end = line_start + close_end_rel;
+    if doc.cursor_byte < close_end {
+        return None;
+    }
+    if !line_no_nl[close_end_rel..]
+        .chars()
+        .all(|c| c == ' ' || c == '\t')
+    {
+        return None;
+    }
+    Some((close_end, line_end, indent))
+}
+
+fn is_smart_pair_candidate(text: &str) -> bool {
+    let mut chars = text.chars();
+    let Some(ch) = chars.next() else {
+        return false;
+    };
+    chars.next().is_none()
+        && matches!(
+            ch,
+            '(' | '[' | '{' | '"' | '\'' | '`' | '$' | ')' | ']' | '}'
+        )
+}
+
+fn insert_text_with_math_guard(doc: &mut Document, text: &str, smart_pairing: bool) {
+    if let Some((close_end, line_end, indent)) = auto_newline_after_display_math(doc, text) {
+        if smart_pairing && is_smart_pair_candidate(text) {
+            doc.replace_range(close_end, line_end, &format!("\n{indent}"));
+            if handle_smart_pairing_text(doc, text) {
+                return;
+            }
+            doc.insert_text(text);
+            return;
+        }
+        let normalized = text.replace("\r\n", "\n");
+        let rep = format!("\n{indent}{normalized}");
+        doc.replace_range(close_end, line_end, &rep);
+        return;
+    }
+    if !(smart_pairing && handle_smart_pairing_text(doc, text)) {
+        doc.insert_text(text);
+    }
 }
 
 fn handle_smart_pairing_text(doc: &mut Document, text: &str) -> bool {
@@ -9290,6 +9427,169 @@ mod tests {
         let set_after_delete = ValidLinkSet::from_vault_files(Some(vault), &[a]);
         assert!(!set_after_delete.is_valid("b", Some(vault)));
         assert!(set_after_delete.is_valid("https://example.com", Some(vault)));
+    }
+
+    #[test]
+    fn typing_after_display_math_auto_inserts_newline() {
+        let ctx = egui::Context::default();
+        let palette = ThemePalette::obsidian_night();
+        let macros = MacroRegistry::new();
+        let mut math_renderer = MathRenderer::new();
+        let editor_id = egui::Id::unique(("test_editor", "math_guard"));
+
+        let base_input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
+            focused: true,
+            ..Default::default()
+        };
+
+        let focus_editor = |editor: &mut LivePreviewEditor, doc: &mut Document, mr: &mut MathRenderer| {
+            editor.request_focus_next = true;
+            run_editor_frame(&ctx, base_input(), editor, doc, mr, &macros, &palette, editor_id);
+        };
+
+        // 1. Single-line `$$...$$ ` + typing `and` trims trailing space and inserts newline
+        let mut doc = Document::new("# test\n$$\\ba E[u\\mid X]&{}=0\\ea$$ ");
+        doc.set_cursor(doc.len_bytes(), false);
+        let mut editor = LivePreviewEditor::new();
+        focus_editor(&mut editor, &mut doc, &mut math_renderer);
+
+        for ch in ["a", "n", "d"] {
+            let mut inp = base_input();
+            inp.events.push(Event::Text(ch.to_string()));
+            run_editor_frame(&ctx, inp, &mut editor, &mut doc, &mut math_renderer, &macros, &palette, editor_id);
+        }
+        assert_eq!(doc.full_text(), "# test\n$$\\ba E[u\\mid X]&{}=0\\ea$$\nand");
+        assert!(matches!(doc.blocks[1].kind, BlockKind::MathBlock { closed: true, .. }));
+        assert!(matches!(doc.blocks[2].kind, BlockKind::Paragraph));
+
+        // 2. Single undo reverts the auto-newlined first char cleanly
+        doc.undo(); // 'd'
+        doc.undo(); // 'n'
+        doc.undo(); // '\na'
+        assert_eq!(doc.full_text(), "# test\n$$\\ba E[u\\mid X]&{}=0\\ea$$ ");
+
+        // 3. Multi-line closing `$$|` + Chinese IME commit auto-newlines
+        let mut doc = Document::new("$$\nE = mc^2\n$$");
+        doc.set_cursor(doc.len_bytes(), false);
+        let mut editor = LivePreviewEditor::new();
+        focus_editor(&mut editor, &mut doc, &mut math_renderer);
+
+        let mut inp = base_input();
+        inp.events.push(Event::Ime(ImeEvent::Preedit {
+            text: "yinwei".to_string(),
+            active_range_chars: Some(0..6),
+        }));
+        run_editor_frame(&ctx, inp, &mut editor, &mut doc, &mut math_renderer, &macros, &palette, editor_id);
+        let mut inp = base_input();
+        inp.events.push(Event::Ime(ImeEvent::Commit("因为".to_string())));
+        run_editor_frame(&ctx, inp, &mut editor, &mut doc, &mut math_renderer, &macros, &palette, editor_id);
+        assert_eq!(doc.full_text(), "$$\nE = mc^2\n$$\n因为");
+
+        // 4. Indented single-line `  $$x=1$$` + Paste preserves indent
+        let mut doc = Document::new("  $$x=1$$");
+        doc.set_cursor(doc.len_bytes(), false);
+        let mut editor = LivePreviewEditor::new();
+        focus_editor(&mut editor, &mut doc, &mut math_renderer);
+
+        let mut inp = base_input();
+        inp.events.push(Event::Paste("then".to_string()));
+        run_editor_frame(&ctx, inp, &mut editor, &mut doc, &mut math_renderer, &macros, &palette, editor_id);
+        assert_eq!(doc.full_text(), "  $$x=1$$\n  then");
+
+        // 5. Smart-pairing delimiter (`$`) after `$$x=1$$|` starts on the next line
+        let mut doc = Document::new("$$x=1$$");
+        doc.set_cursor(doc.len_bytes(), false);
+        let mut editor = LivePreviewEditor::new();
+        focus_editor(&mut editor, &mut doc, &mut math_renderer);
+
+        let mut inp = base_input();
+        inp.events.push(Event::Text("$".to_string()));
+        run_editor_frame(&ctx, inp, &mut editor, &mut doc, &mut math_renderer, &macros, &palette, editor_id);
+        assert_eq!(doc.full_text(), "$$x=1$$\n$$");
+        assert_eq!(doc.cursor_byte, "$$x=1$$\n$".len());
+
+        // 6. Does NOT trigger inside `$$x|$$`, on empty `$$$$|`, unclosed `$$|`, inline `设 $$x$$|`, or plain space
+        let mut inside = Document::new("$$x$$");
+        inside.set_cursor(3, false);
+        assert!(auto_newline_after_display_math(&inside, "y").is_none());
+
+        let mut empty = Document::new("$$$$");
+        empty.set_cursor(4, false);
+        assert!(auto_newline_after_display_math(&empty, "a").is_none());
+
+        let mut unclosed = Document::new("$$");
+        unclosed.set_cursor(2, false);
+        assert!(auto_newline_after_display_math(&unclosed, "a").is_none());
+
+        let mut inline_dd = Document::new("设 $$x$$");
+        inline_dd.set_cursor("设 $$x$$".len(), false);
+        assert!(auto_newline_after_display_math(&inline_dd, "a").is_none());
+
+        let mut after_closed = Document::new("$$x$$");
+        after_closed.set_cursor("$$x$$".len(), false);
+        assert!(auto_newline_after_display_math(&after_closed, " ").is_none());
+        assert!(auto_newline_after_display_math(&after_closed, "\n").is_none());
+    }
+
+    #[test]
+    fn option_arrow_word_movement_and_selection_in_editor() {
+        let ctx = egui::Context::default();
+        let palette = ThemePalette::obsidian_night();
+        let macros = MacroRegistry::new();
+        let mut math_renderer = MathRenderer::new();
+        let editor_id = egui::Id::unique(("test_editor", "opt_arrow"));
+
+        let base_input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
+            focused: true,
+            ..Default::default()
+        };
+
+        let mut doc = Document::new("alpha(beta) $$E=mc^2$$ gamma");
+        doc.set_cursor(doc.len_bytes(), false);
+        let mut editor = LivePreviewEditor::new();
+        editor.request_focus_next = true;
+        run_editor_frame(&ctx, base_input(), &mut editor, &mut doc, &mut math_renderer, &macros, &palette, editor_id);
+
+        let send_key = |editor: &mut LivePreviewEditor, doc: &mut Document, mr: &mut MathRenderer, key: Key, alt: bool, shift: bool| {
+            let mut inp = base_input();
+            inp.events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    alt,
+                    shift,
+                    ..Default::default()
+                },
+            });
+            run_editor_frame(&ctx, inp, editor, doc, mr, &macros, &palette, editor_id);
+        };
+
+        // Option+Left moves word-by-word past punctuation (`$$`, `^`, `=`, `)`)
+        send_key(&mut editor, &mut doc, &mut math_renderer, Key::ArrowLeft, true, false);
+        assert_eq!(&doc.full_text()[doc.cursor_byte..], "gamma");
+        send_key(&mut editor, &mut doc, &mut math_renderer, Key::ArrowLeft, true, false);
+        assert_eq!(&doc.full_text()[doc.cursor_byte..], "2$$ gamma");
+        send_key(&mut editor, &mut doc, &mut math_renderer, Key::ArrowLeft, true, false);
+        assert_eq!(&doc.full_text()[doc.cursor_byte..], "mc^2$$ gamma");
+        send_key(&mut editor, &mut doc, &mut math_renderer, Key::ArrowLeft, true, false);
+        assert_eq!(&doc.full_text()[doc.cursor_byte..], "E=mc^2$$ gamma");
+
+        // Option+Shift+Right selects word forward
+        send_key(&mut editor, &mut doc, &mut math_renderer, Key::ArrowRight, true, true);
+        assert_eq!(doc.selected_text().as_deref(), Some("E"));
+
+        // Option+Right clears selection and jumps to end of next word
+        send_key(&mut editor, &mut doc, &mut math_renderer, Key::ArrowRight, true, false);
+        assert!(doc.selection_range().is_none());
+        assert_eq!(&doc.full_text()[doc.cursor_byte..], "^2$$ gamma");
+
+        // Option+Delete deletes next word forward cleanly
+        send_key(&mut editor, &mut doc, &mut math_renderer, Key::Delete, true, false);
+        assert_eq!(doc.full_text(), "alpha(beta) $$E=mc$$ gamma");
     }
 }
 

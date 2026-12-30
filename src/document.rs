@@ -473,6 +473,24 @@ impl Document {
         }
     }
 
+    pub fn delete_word_forward(&mut self) {
+        if let Some((s, e)) = self.selection_range() {
+            self.apply_edit(s, e, "", s, CoalesceKind::None, true);
+            return;
+        }
+        let next = self.next_word_boundary(self.cursor_byte);
+        if next > self.cursor_byte {
+            self.apply_edit(
+                self.cursor_byte,
+                next,
+                "",
+                self.cursor_byte,
+                CoalesceKind::None,
+                true,
+            );
+        }
+    }
+
     pub fn delete_to_line_start(&mut self) {
         if let Some((s, e)) = self.selection_range() {
             self.apply_edit(s, e, "", s, CoalesceKind::None, true);
@@ -773,14 +791,19 @@ impl Document {
     pub fn prev_word_boundary(&self, byte_pos: usize) -> usize {
         let b = clamp_char_boundary(&self.rope, byte_pos);
         let mut ch_idx = self.rope.byte_to_char(b);
-        while ch_idx > 0 && self.rope.char(ch_idx - 1).is_whitespace() {
+        while ch_idx > 0
+            && matches!(
+                classify_word_char(self.rope.char(ch_idx - 1)),
+                WordClass::Whitespace | WordClass::Punct
+            )
+        {
             ch_idx -= 1;
         }
-        while ch_idx > 0 {
-            let c = self.rope.char(ch_idx - 1);
-            if c.is_whitespace() || (c.is_ascii_punctuation() && c != '_') {
-                break;
-            }
+        if ch_idx == 0 {
+            return 0;
+        }
+        let target = classify_word_char(self.rope.char(ch_idx - 1));
+        while ch_idx > 0 && classify_word_char(self.rope.char(ch_idx - 1)) == target {
             ch_idx -= 1;
         }
         self.rope.char_to_byte(ch_idx)
@@ -790,17 +813,45 @@ impl Document {
         let b = clamp_char_boundary(&self.rope, byte_pos);
         let total = self.rope.len_chars();
         let mut ch_idx = self.rope.byte_to_char(b);
-        while ch_idx < total && self.rope.char(ch_idx).is_whitespace() {
+        while ch_idx < total
+            && matches!(
+                classify_word_char(self.rope.char(ch_idx)),
+                WordClass::Whitespace | WordClass::Punct
+            )
+        {
             ch_idx += 1;
         }
-        while ch_idx < total {
-            let c = self.rope.char(ch_idx);
-            if c.is_whitespace() || (c.is_ascii_punctuation() && c != '_') {
-                break;
-            }
+        if ch_idx >= total {
+            return self.rope.len_bytes();
+        }
+        let target = classify_word_char(self.rope.char(ch_idx));
+        while ch_idx < total && classify_word_char(self.rope.char(ch_idx)) == target {
             ch_idx += 1;
         }
         self.rope.char_to_byte(ch_idx)
+    }
+
+    /// Returns the contiguous same-class token range around `byte_pos` (used by double-click).
+    pub fn word_range_at(&self, byte_pos: usize) -> (usize, usize) {
+        let total = self.rope.len_chars();
+        if total == 0 {
+            return (0, 0);
+        }
+        let b = clamp_char_boundary(&self.rope, byte_pos);
+        let mut anchor = self.rope.byte_to_char(b);
+        if anchor >= total {
+            anchor = total - 1;
+        }
+        let cls = classify_word_char(self.rope.char(anchor));
+        let mut start = anchor;
+        while start > 0 && classify_word_char(self.rope.char(start - 1)) == cls {
+            start -= 1;
+        }
+        let mut end = anchor + 1;
+        while end < total && classify_word_char(self.rope.char(end)) == cls {
+            end += 1;
+        }
+        (self.rope.char_to_byte(start), self.rope.char_to_byte(end))
     }
 
     pub fn undo(&mut self) -> bool {
@@ -1649,7 +1700,41 @@ pub fn parse_callout_body_lines(lines: &[String]) -> Vec<CalloutBodyItem> {
     items
 }
 
-fn find_closing_double_dollar(s: &str) -> Option<usize> {
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum WordClass {
+    Whitespace,
+    Word,
+    Cjk,
+    Punct,
+}
+
+fn is_cjk_word_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x2E80..=0x2EFF
+            | 0x3040..=0x30FF
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2CEAF
+    )
+}
+
+fn classify_word_char(c: char) -> WordClass {
+    if c.is_whitespace() {
+        WordClass::Whitespace
+    } else if is_cjk_word_char(c) {
+        WordClass::Cjk
+    } else if c.is_alphanumeric() || c == '_' {
+        WordClass::Word
+    } else {
+        WordClass::Punct
+    }
+}
+
+pub(crate) fn find_closing_double_dollar(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i + 1 < bytes.len() {
@@ -2895,5 +2980,68 @@ mod tests {
             doc.blocks[0].kind,
             BlockKind::MathBlock { ref tex, closed: true } if tex == "x"
         ));
+    }
+
+    #[test]
+    fn word_boundaries_skip_punctuation_and_handle_cjk_and_latex() {
+        let doc = Document::new("foo(bar_1).baz $$E[u\\mid X]$$ 你好world，世界");
+
+        // Backward from end must step cleanly through every word and never stall on punctuation.
+        let full = doc.full_text();
+        let mut positions = Vec::new();
+        let mut cur = doc.len_bytes();
+        while cur > 0 {
+            let next = doc.prev_word_boundary(cur);
+            assert!(next < cur, "prev_word_boundary stalled at byte {cur}");
+            positions.push(&full[next..cur]);
+            cur = next;
+        }
+        assert_eq!(positions[0], "世界");
+        assert_eq!(positions[1], "world，");
+        assert_eq!(positions[2], "你好");
+        assert!(positions.iter().any(|s| s.starts_with("baz")));
+        assert!(positions.iter().any(|s| s.starts_with("bar_1")));
+        assert!(positions.last().is_some_and(|s| s.starts_with("foo")));
+
+        // Forward from start must step cleanly through every word and never stall on punctuation.
+        let mut fwd_cur = 0;
+        let mut steps = 0;
+        while fwd_cur < doc.len_bytes() {
+            let next = doc.next_word_boundary(fwd_cur);
+            assert!(next > fwd_cur, "next_word_boundary stalled at byte {fwd_cur}");
+            fwd_cur = next;
+            steps += 1;
+            assert!(steps < 64);
+        }
+
+        // Exact macOS-style Option+Right stops at end of each word.
+        let d2 = Document::new("foo(bar) baz");
+        assert_eq!(d2.next_word_boundary(0), 3); // foo|
+        assert_eq!(d2.next_word_boundary(3), 7); // foo(bar|
+        assert_eq!(d2.next_word_boundary(7), 12); // foo(bar) baz|
+
+        // Exact macOS-style Option+Left stops at start of each word.
+        assert_eq!(d2.prev_word_boundary(12), 9); // |baz
+        assert_eq!(d2.prev_word_boundary(9), 4); // |bar)
+        assert_eq!(d2.prev_word_boundary(4), 0); // |foo
+
+        // Pure punctuation moves cleanly to boundary instead of stalling.
+        let punct = Document::new("$$$");
+        assert_eq!(punct.prev_word_boundary(3), 0);
+        assert_eq!(punct.next_word_boundary(0), 3);
+
+        // Double-click word_range_at isolates tokens inside punctuation.
+        let (ws, we) = d2.word_range_at(5);
+        assert_eq!(&d2.full_text()[ws..we], "bar");
+        let (ps, pe) = d2.word_range_at(3);
+        assert_eq!(&d2.full_text()[ps..pe], "(");
+
+        // Forward word delete (`Option+Delete`).
+        let mut d3 = Document::new("alpha, beta gamma");
+        d3.set_cursor(0, false);
+        d3.delete_word_forward();
+        assert_eq!(d3.full_text(), ", beta gamma");
+        d3.delete_word_forward();
+        assert_eq!(d3.full_text(), " gamma");
     }
 }
