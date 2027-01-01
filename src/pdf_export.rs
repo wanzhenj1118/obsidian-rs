@@ -8,7 +8,10 @@ use crate::document::{
     InlineSpanKind, TableAlign,
 };
 use crate::macros::MacroRegistry;
-use crate::media_renderer::{decode_image_rgba, is_image_path, is_markdown_path, load_note_transclusion, resolve_embed_path};
+use crate::media_renderer::{
+    decode_image_rgba, is_image_path, is_image_target, is_markdown_path, load_note_transclusion,
+    resolve_embed_path,
+};
 use crate::mermaid::{is_mermaid_lang, layout_mermaid, DiagramPrimitive};
 use crate::pdf_viewer::is_pdf_path;
 use crate::theme::ThemePalette;
@@ -1618,6 +1621,17 @@ mod mac_pdf {
             base_bold: bool,
             base_color: Color32,
         ) -> Vec<InlineItem> {
+            self.tokenize_inline_items_with_max_w(text, size, base_bold, base_color, self.content_w())
+        }
+
+        fn tokenize_inline_items_with_max_w(
+            &self,
+            text: &str,
+            size: f64,
+            base_bold: bool,
+            base_color: Color32,
+            max_w: f64,
+        ) -> Vec<InlineItem> {
             let spans = parse_inlines(text, 0);
             let mut items: Vec<InlineItem> = Vec::new();
 
@@ -1777,13 +1791,110 @@ mod mac_pdf {
                         let link_opt = target.starts_with('#').then_some(target);
                         push_text(&mut items, &text[display_start..display_end], base_bold, false, false, false, false, self.palette.link, link_opt);
                     }
-                    InlineSpanKind::Image { alt_start, alt_end, target, .. } => {
-                        let label = if alt_end > alt_start {
-                            format!("[{}]", &text[alt_start..alt_end])
+                    InlineSpanKind::Image { alt_start, alt_end, target, is_wiki, width } => {
+                        let raw_alt = if alt_end > alt_start && alt_end <= text.len() {
+                            text[alt_start..alt_end].trim()
                         } else {
-                            format!("[{target}]")
+                            ""
                         };
-                        push_text(&mut items, &label, false, true, false, false, false, self.palette.text_secondary, None);
+                        let cleaned_alt = if is_wiki {
+                            raw_alt.to_string()
+                        } else {
+                            crate::document::parse_alt_and_width(raw_alt).0
+                        };
+                        let caption = if !cleaned_alt.is_empty()
+                            && !(is_wiki && cleaned_alt == target.trim())
+                        {
+                            Some(cleaned_alt.clone())
+                        } else {
+                            None
+                        };
+                        let resolved = resolve_embed_path(&target, self.source_path, self.vault_root);
+                        match resolved {
+                            Some(path) if is_image_path(&path) => {
+                                let max_draw_w = width
+                                    .map(|w| (w as f64 * 0.72).min(max_w).max(8.0))
+                                    .unwrap_or(max_w);
+                                let body_h = self.page_h - self.margin_top - self.margin_bot;
+                                let max_draw_h = if max_w < 200.0 {
+                                    (body_h * 0.76).min(180.0)
+                                } else {
+                                    body_h * 0.76
+                                };
+                                let loaded = if let Some((cg_img, w_px, h_px)) = try_load_jpeg_passthrough(&path) {
+                                    Ok((PdfImageData::Jpeg(OwnedCgImage(cg_img)), w_px, h_px))
+                                } else {
+                                    decode_image_rgba(&path, 2400).map(|(w_px, h_px, pixels)| {
+                                        (
+                                            PdfImageData::Rgba { w: w_px, h: h_px, pixels },
+                                            w_px as usize,
+                                            h_px as usize,
+                                        )
+                                    })
+                                };
+                                match loaded {
+                                    Ok((data, w_px, h_px)) => {
+                                        let aspect = (h_px as f64) / (w_px.max(1) as f64);
+                                        let mut draw_w = (w_px as f64 * 0.75).min(max_draw_w);
+                                        let mut draw_h = draw_w * aspect;
+                                        if draw_h > max_draw_h && draw_h > 0.0 {
+                                            let s = max_draw_h / draw_h;
+                                            draw_h *= s;
+                                            draw_w *= s;
+                                        }
+                                        let display_break = draw_w > 64.0 || draw_h > 48.0 || caption.is_some();
+                                        items.push(InlineItem::Image {
+                                            data,
+                                            w_pt: draw_w,
+                                            h_pt: draw_h,
+                                            caption,
+                                            display_break,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let msg = if e.contains("Operation not permitted")
+                                            || e.contains("Permission denied")
+                                        {
+                                            format!("[无权读取图片: {target}]")
+                                        } else {
+                                            format!("[图片加载失败: {target} ({e})]")
+                                        };
+                                        push_text(
+                                            &mut items,
+                                            &msg,
+                                            false,
+                                            true,
+                                            false,
+                                            false,
+                                            false,
+                                            self.palette.danger,
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                            None if is_image_target(&target) => {
+                                push_text(
+                                    &mut items,
+                                    &format!("[未找到图片: {target}]"),
+                                    false,
+                                    true,
+                                    false,
+                                    false,
+                                    false,
+                                    self.palette.danger,
+                                    None,
+                                );
+                            }
+                            _ => {
+                                let label = if !raw_alt.is_empty() {
+                                    format!("[{raw_alt}]")
+                                } else {
+                                    format!("[{target}]")
+                                };
+                                push_text(&mut items, &label, false, true, false, false, false, self.palette.text_secondary, None);
+                            }
+                        }
                     }
                     InlineSpanKind::Math { inner_start, inner_end } => {
                         let tex = text[inner_start..inner_end].trim();
@@ -1806,10 +1917,33 @@ mod mac_pdf {
             let mut lines: Vec<WrappedLine> = Vec::new();
             let mut cur: Vec<InlineItem> = Vec::new();
             let mut cur_w = 0.0f64;
+            let mut after_display_break = false;
 
             for item in items {
+                let is_display_break = matches!(&item, InlineItem::Image { display_break: true, .. });
                 let iw = item.width();
+                if is_display_break {
+                    if !cur.is_empty() {
+                        while matches!(cur.last(), Some(InlineItem::Text { text, .. }) if text.trim().is_empty()) {
+                            if let Some(removed) = cur.pop() {
+                                cur_w -= removed.width();
+                            }
+                        }
+                        if !cur.is_empty() {
+                            lines.push(build_wrapped_line(cur, cur_w, base_size));
+                        }
+                        cur = Vec::new();
+                        cur_w = 0.0;
+                    }
+                    lines.push(build_wrapped_line(vec![item], iw, base_size));
+                    after_display_break = true;
+                    continue;
+                }
                 let is_space = matches!(&item, InlineItem::Text { text, .. } if text.trim().is_empty());
+                if after_display_break && is_space {
+                    continue;
+                }
+                after_display_break = false;
                 if !cur.is_empty() && cur_w + iw > max_w && !is_space {
                     // Trim trailing spaces
                     while matches!(cur.last(), Some(InlineItem::Text { text, .. }) if text.trim().is_empty()) {
@@ -1935,6 +2069,49 @@ mod mac_pdf {
                             self.draw_math_vector(cx, img_top, m);
                             cx += m.w_pt;
                         }
+                        InlineItem::Image {
+                            data,
+                            w_pt,
+                            h_pt,
+                            caption,
+                            display_break,
+                        } => {
+                            let ix = if *display_break {
+                                x + (max_w - *w_pt).max(0.0) * 0.5
+                            } else {
+                                cx
+                            };
+                            let y_top = if *display_break {
+                                self.y + 3.0
+                            } else {
+                                baseline_y - *h_pt * 0.85
+                            };
+                            match data {
+                                PdfImageData::Jpeg(cg) => {
+                                    self.draw_cg_image(ix, y_top, *w_pt, *h_pt, cg.0);
+                                }
+                                PdfImageData::Rgba { w, h, pixels } => {
+                                    self.draw_rgba_image(ix, y_top, *w_pt, *h_pt, *w, *h, pixels);
+                                }
+                            }
+                            self.stroke_rect(ix, y_top, *w_pt, *h_pt, self.palette.border, 0.5, false);
+                            if *display_break {
+                                if let Some(cap) = caption {
+                                    let tw = self.measure_text(cap, 8.5, false, true, false);
+                                    self.draw_text_run(
+                                        x + (max_w - tw).max(0.0) * 0.5,
+                                        y_top + *h_pt + 11.0,
+                                        cap,
+                                        8.5,
+                                        self.palette.text_muted,
+                                        false,
+                                        true,
+                                        false,
+                                    );
+                                }
+                            }
+                            cx += *w_pt;
+                        }
                     }
                 }
                 self.y += h;
@@ -1959,7 +2136,13 @@ mod mac_pdf {
                         self.register_anchor(&format!("fn-{label}"), self.y);
                         let prefix = format!("[{label}] ");
                         let prefix_w = self.measure_text(&prefix, fn_fs, true, false, false);
-                        let items = self.tokenize_inline_items(body, fn_fs, false, self.palette.text_secondary);
+                        let items = self.tokenize_inline_items_with_max_w(
+                            body,
+                            fn_fs,
+                            false,
+                            self.palette.text_secondary,
+                            (content_w - prefix_w).max(80.0),
+                        );
                         let lines = self.wrap_inline_items(items, (content_w - prefix_w).max(80.0), fn_fs);
                         let first_h = lines.first().map(|l| l.ascent + l.descent + 3.5).unwrap_or(12.0);
                         self.ensure_space(first_h + 2.0);
@@ -2035,7 +2218,13 @@ mod mac_pdf {
                     BlockKind::Quote { marker_len } => {
                         let raw = doc.slice_string(block.byte_start, block.byte_end);
                         let text = raw.get(*marker_len..).unwrap_or(&raw);
-                        let items = self.tokenize_inline_items(text, self.base_fs, false, self.palette.text_secondary);
+                        let items = self.tokenize_inline_items_with_max_w(
+                            text,
+                            self.base_fs,
+                            false,
+                            self.palette.text_secondary,
+                            content_w - 18.0,
+                        );
                         let lines = self.wrap_inline_items(items, content_w - 18.0, self.base_fs);
                         let h: f64 = lines.iter().map(|l| l.ascent + l.descent + 4.0).sum::<f64>() + 8.0;
                         self.ensure_space(h.min(self.page_h * 0.4));
@@ -2058,7 +2247,13 @@ mod mac_pdf {
                         } else {
                             self.palette.text_primary
                         };
-                        let items = self.tokenize_inline_items(text, self.base_fs, false, item_color);
+                        let items = self.tokenize_inline_items_with_max_w(
+                            text,
+                            self.base_fs,
+                            false,
+                            item_color,
+                            (content_w - extra - 18.0).max(80.0),
+                        );
                         let lines = self.wrap_inline_items(items, (content_w - extra - 18.0).max(80.0), self.base_fs);
                         let first_h = lines.first().map(|l| l.ascent + l.descent + 4.5).unwrap_or(14.0);
                         self.ensure_space(first_h + 2.0);
@@ -2420,7 +2615,13 @@ mod mac_pdf {
                 for c in 0..num_cols {
                     let txt = cells.get(c).map(|s| s.as_str()).unwrap_or("");
                     let color = if bold { pw.palette.heading } else { pw.palette.text_primary };
-                    let items = pw.tokenize_inline_items(txt, cell_fs, bold, color);
+                    let items = pw.tokenize_inline_items_with_max_w(
+                        txt,
+                        cell_fs,
+                        bold,
+                        color,
+                        (col_w - pad_x * 2.0).max(20.0),
+                    );
                     let wrapped = pw.wrap_inline_items(items, (col_w - pad_x * 2.0).max(20.0), cell_fs);
                     let h: f64 = wrapped.iter().map(|l| l.ascent + l.descent + 3.0).sum();
                     max_h = max_h.max(h);
@@ -2511,18 +2712,25 @@ mod mac_pdf {
                         total_body_h += h;
                     }
                     CalloutBodyItem::Paragraph(t) => {
-                        let items = self.tokenize_inline_items(t, self.base_fs * 0.96, false, self.palette.text_primary);
+                        let items = self.tokenize_inline_items_with_max_w(
+                            t,
+                            self.base_fs * 0.96,
+                            false,
+                            self.palette.text_primary,
+                            inner_w,
+                        );
                         let lines = self.wrap_inline_items(items, inner_w, self.base_fs * 0.96);
                         let h: f64 = lines.iter().map(|l| l.ascent + l.descent + 4.0).sum();
                         pre_wrapped.push((CalloutRenderItem::Lines(lines), h + 1.5));
                         total_body_h += h + 1.5;
                     }
                     CalloutBodyItem::ListItem { ordered, marker, text, task } => {
-                        let items = self.tokenize_inline_items(
+                        let items = self.tokenize_inline_items_with_max_w(
                             text,
                             self.base_fs * 0.96,
                             false,
                             if *task == Some(true) { self.palette.text_muted } else { self.palette.text_primary },
+                            (inner_w - 14.0).max(40.0),
                         );
                         let lines = self.wrap_inline_items(items, (inner_w - 14.0).max(40.0), self.base_fs * 0.96);
                         let h: f64 = lines.iter().map(|l| l.ascent + l.descent + 4.0).sum();
@@ -2712,10 +2920,26 @@ mod mac_pdf {
                     unsafe {
                         CGImageRelease(cg_img);
                     }
-                } else if let Ok((w_px, h_px, rgba)) = decode_image_rgba(&resolved, 2400) {
-                    draw_with_dims(self, w_px as usize, h_px as usize, &|pw, x, y_top, dw, dh| {
-                        pw.draw_rgba_image(x, y_top, dw, dh, w_px, h_px, &rgba);
-                    });
+                } else {
+                    match decode_image_rgba(&resolved, 2400) {
+                        Ok((w_px, h_px, rgba)) => {
+                            draw_with_dims(self, w_px as usize, h_px as usize, &|pw, x, y_top, dw, dh| {
+                                pw.draw_rgba_image(x, y_top, dw, dh, w_px, h_px, &rgba);
+                            });
+                        }
+                        Err(e) => {
+                            let msg = if e.contains("Operation not permitted")
+                                || e.contains("Permission denied")
+                            {
+                                format!("[无权读取图片: {target}]")
+                            } else {
+                                format!("[图片加载失败: {target} ({e})]")
+                            };
+                            let items = self.tokenize_inline_items(&msg, self.base_fs * 0.9, false, self.palette.danger);
+                            let lines = self.wrap_inline_items(items, content_w, self.base_fs * 0.9);
+                            self.draw_wrapped_lines(&lines, self.margin_x, content_w, TableAlign::Left, 3.0, true);
+                        }
+                    }
                 }
             } else if is_pdf_path(&resolved) {
                 let page_0 = page_opt.unwrap_or(1).saturating_sub(1);
@@ -2776,6 +3000,23 @@ mod mac_pdf {
         }
     }
 
+    struct OwnedCgImage(CGImageRef);
+
+    impl Drop for OwnedCgImage {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CGImageRelease(self.0);
+                }
+            }
+        }
+    }
+
+    enum PdfImageData {
+        Jpeg(OwnedCgImage),
+        Rgba { w: u32, h: u32, pixels: Vec<u8> },
+    }
+
     enum InlineItem {
         Text {
             text: String,
@@ -2790,6 +3031,13 @@ mod mac_pdf {
             link: Option<String>,
         },
         Math(MathVector),
+        Image {
+            data: PdfImageData,
+            w_pt: f64,
+            h_pt: f64,
+            caption: Option<String>,
+            display_break: bool,
+        },
     }
 
     impl InlineItem {
@@ -2797,6 +3045,7 @@ mod mac_pdf {
             match self {
                 InlineItem::Text { w, .. } => *w,
                 InlineItem::Math(m) => m.w_pt,
+                InlineItem::Image { w_pt, .. } => *w_pt,
             }
         }
     }
@@ -2821,6 +3070,20 @@ mod mac_pdf {
                     let above = (m.h_pt - m.depth_pt).max(0.0);
                     ascent = ascent.max(above + 1.0);
                     descent = descent.max(m.depth_pt + 1.0);
+                }
+                InlineItem::Image {
+                    h_pt,
+                    caption,
+                    display_break,
+                    ..
+                } => {
+                    if *display_break {
+                        ascent = ascent.max(*h_pt + 3.0);
+                        descent = descent.max(if caption.is_some() { 16.0 } else { 4.0 });
+                    } else {
+                        ascent = ascent.max(*h_pt * 0.85 + 1.0);
+                        descent = descent.max(*h_pt * 0.15 + 1.0);
+                    }
                 }
             }
         }
@@ -3150,6 +3413,95 @@ $$
             crate::pdf_viewer::render_pdf_page_rgba(&out_pdf, 0, 1200, false).unwrap();
         let f = std::fs::File::create(out_dir.join("edge_page1.png")).unwrap();
         let mut enc = png::Encoder::new(f, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&rgba).unwrap();
+    }
+
+    #[test]
+    fn embeds_inline_images_in_paragraphs_callouts_and_tables() {
+        let out_dir = std::path::PathBuf::from("/tmp/agy-scratch/obsidian-rs-inline-img-pdf");
+        let assets = out_dir.join("assets");
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&assets).unwrap();
+
+        let img_path = assets.join("Pasted image 20261230-124812.png");
+        let (w, h) = (160u32, 90u32);
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                pixels.extend_from_slice(&[
+                    ((x * 255) / w) as u8,
+                    ((y * 255) / h) as u8,
+                    160u8,
+                    255u8,
+                ]);
+            }
+        }
+        {
+            let f = std::fs::File::create(&img_path).unwrap();
+            let mut enc = png::Encoder::new(f, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&pixels).unwrap();
+        }
+
+        let md = "\
+# 内联图片导出测试
+
+and through the graph ![[assets/Pasted image 20261230-124812.png]]
+
+percent encoded inline ![示意图|180](assets/Pasted%20image%2020261230-124812.png) tail text
+
+> [!note] Callout with image
+> 看下图 ![[assets/Pasted image 20261230-124812.png|200]]
+
+| 项目 | 图片 |
+| --- | --- |
+| 示例 | ![[assets/Pasted image 20261230-124812.png|120]] |
+";
+        let doc = Document::new(md);
+        let mut macros = MacroRegistry::new();
+        macros.load_tex_str(crate::macros::DEFAULT_MACROS_TEX);
+        let out_pdf = out_dir.join("inline_img_test.pdf");
+        let res = export_markdown_to_pdf(
+            &doc,
+            Some(&out_dir.join("test.md")),
+            Some(&out_dir),
+            &macros,
+            &out_pdf,
+            &PdfExportOptions {
+                doc_title: "内联图片测试".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("inline image pdf export should succeed");
+        assert!(res.pages >= 1);
+
+        let pdf_bytes = std::fs::read(&out_pdf).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
+        let image_count = pdf_bytes
+            .windows(b"/Subtype /Image".len())
+            .filter(|w| *w == b"/Subtype /Image")
+            .count();
+        assert!(
+            image_count >= 1,
+            "expected embedded /Subtype /Image XObject, found 0"
+        );
+        // Ensure the table cell image was NOT broken by the `|` inside `![[...|120]]`.
+        assert!(
+            doc.blocks.iter().any(|b| matches!(
+                &b.kind,
+                crate::document::BlockKind::Table { rows, .. }
+                    if rows.first().and_then(|r| r.get(1)).is_some_and(|c| c.contains("]]"))
+            )),
+            "expected table cell to preserve wikilink width syntax `![[...|120]]`"
+        );
+
+        let (rw, rh, rgba, _, _) =
+            crate::pdf_viewer::render_pdf_page_rgba(&out_pdf, 0, 1200, false).unwrap();
+        let f = std::fs::File::create(out_dir.join("inline_img_page1.png")).unwrap();
+        let mut enc = png::Encoder::new(f, rw, rh);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         enc.write_header().unwrap().write_image_data(&rgba).unwrap();

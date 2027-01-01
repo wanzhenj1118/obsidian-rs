@@ -22,7 +22,8 @@ use crate::link_rewrite::ValidLinkSet;
 use crate::macros::MacroRegistry;
 use crate::math_renderer::MathRenderer;
 use crate::media_renderer::{
-    is_image_path, is_markdown_path, resolve_embed_path, ImageSnapshot, MediaRenderer,
+    is_image_path, is_image_target, is_markdown_path, resolve_embed_path, ImageSnapshot,
+    MediaRenderer,
 };
 use crate::mermaid::{is_mermaid_lang, layout_mermaid, paint_diagram_egui};
 use crate::pdf_viewer::is_pdf_path;
@@ -1960,6 +1961,9 @@ impl LivePreviewEditor {
                         palette,
                         dpr,
                         link_check,
+                        extra.media.as_deref_mut(),
+                        extra.doc_path,
+                        extra.vault_root,
                         visual_rows,
                         card_buttons,
                         hover_pointer,
@@ -2032,6 +2036,9 @@ impl LivePreviewEditor {
                         palette,
                         dpr,
                         link_check,
+                        extra.media.as_deref_mut(),
+                        extra.doc_path,
+                        extra.vault_root,
                         visual_rows,
                         cursor_rect_out,
                     ) + 6.0
@@ -2060,6 +2067,9 @@ impl LivePreviewEditor {
                         palette,
                         dpr,
                         link_check,
+                        extra.media.as_deref_mut(),
+                        extra.doc_path,
+                        extra.vault_root,
                         visual_rows,
                         hover_pointer,
                     )
@@ -2084,6 +2094,9 @@ impl LivePreviewEditor {
                         palette,
                         dpr,
                         link_check,
+                        extra.media.as_deref_mut(),
+                        extra.doc_path,
+                        extra.vault_root,
                         visual_rows,
                         cursor_rect_out,
                     )
@@ -2174,6 +2187,9 @@ impl LivePreviewEditor {
                     palette,
                     dpr,
                     link_check,
+                    extra.media.as_deref_mut(),
+                    extra.doc_path,
+                    extra.vault_root,
                     visual_rows,
                     cursor_rect_out,
                 );
@@ -2214,6 +2230,9 @@ impl LivePreviewEditor {
                     palette,
                     dpr,
                     link_check,
+                    extra.media.as_deref_mut(),
+                    extra.doc_path,
+                    extra.vault_root,
                     visual_rows,
                     cursor_rect_out,
                 );
@@ -2284,6 +2303,9 @@ impl LivePreviewEditor {
                     palette,
                     dpr,
                     link_check,
+                    extra.media.as_deref_mut(),
+                    extra.doc_path,
+                    extra.vault_root,
                     visual_rows,
                     cursor_rect_out,
                 );
@@ -2366,6 +2388,9 @@ impl LivePreviewEditor {
                     palette,
                     dpr,
                     link_check,
+                    extra.media.as_deref_mut(),
+                    extra.doc_path,
+                    extra.vault_root,
                     visual_rows,
                     cursor_rect_out,
                 );
@@ -2399,6 +2424,9 @@ impl LivePreviewEditor {
                     palette,
                     dpr,
                     link_check,
+                    extra.media.as_deref_mut(),
+                    extra.doc_path,
+                    extra.vault_root,
                     visual_rows,
                     cursor_rect_out,
                 );
@@ -2841,6 +2869,9 @@ impl LivePreviewEditor {
         palette: &ThemePalette,
         dpr: f32,
         link_check: LinkCheck<'_>,
+        mut media: Option<&mut MediaRenderer>,
+        doc_path: Option<&Path>,
+        vault_root: Option<&Path>,
         visual_rows: &mut Vec<VisualRow>,
         card_buttons: &mut Vec<CardButtonHit>,
         hover_pointer: &mut bool,
@@ -2880,28 +2911,12 @@ impl LivePreviewEditor {
                     }
                     CalloutBodyItem::Paragraph(text) => {
                         let spans = parse_inlines(&text, 0);
-                        let (mut job, cmap) = build_inline_rich_job(
-                            &text,
-                            &spans,
-                            0,
-                            font_size * 0.96,
-                            editor_fonts,
-                            false,
-                            palette.text_primary,
-                            palette,
-                            0,
-                            usize::MAX,
-                            None,
-                            None,
-                            0,
-                            None,
-                            link_check,
-                        );
-                        job.wrap.max_width = inner_w;
-                        let galley = ui.fonts_mut(|f| f.layout_job(job));
                         let tpos = Pos2::new(col_left + inner_pad_x + 2.0, cur_y);
-                        // Render inline math directly if present by checking spans
-                        if spans.iter().any(|s| matches!(s.kind, InlineSpanKind::Math { .. })) {
+                        let has_media_or_math = spans.iter().any(|s| {
+                            matches!(s.kind, InlineSpanKind::Math { .. })
+                                || matches!(&s.kind, InlineSpanKind::Image { target, .. } if media.is_some() && is_image_target(target))
+                        });
+                        if has_media_or_math {
                             cur_y += paint_callout_math_paragraph(
                                 ui,
                                 painter,
@@ -2917,9 +2932,31 @@ impl LivePreviewEditor {
                                 macros,
                                 dpr,
                                 link_check,
+                                media.as_deref_mut(),
+                                doc_path,
+                                vault_root,
                                 &mut link_hits,
                             );
                         } else {
+                            let (mut job, cmap) = build_inline_rich_job(
+                                &text,
+                                &spans,
+                                0,
+                                font_size * 0.96,
+                                editor_fonts,
+                                false,
+                                palette.text_primary,
+                                palette,
+                                0,
+                                usize::MAX,
+                                None,
+                                None,
+                                0,
+                                None,
+                                link_check,
+                            );
+                            job.wrap.max_width = inner_w;
+                            let galley = ui.fonts_mut(|f| f.layout_job(job));
                             let h = galley.size().y.max(font_size * 1.45);
                             collect_galley_link_hits(
                                 &galley,
@@ -2967,7 +3004,11 @@ impl LivePreviewEditor {
                             palette.text_primary
                         };
                         let spans = parse_inlines(&text, 0);
-                        if spans.iter().any(|s| matches!(s.kind, InlineSpanKind::Math { .. })) {
+                        let has_media_or_math = spans.iter().any(|s| {
+                            matches!(s.kind, InlineSpanKind::Math { .. })
+                                || matches!(&s.kind, InlineSpanKind::Image { target, .. } if media.is_some() && is_image_target(target))
+                        });
+                        if has_media_or_math {
                             cur_y += paint_callout_math_paragraph(
                                 ui,
                                 painter,
@@ -2983,6 +3024,9 @@ impl LivePreviewEditor {
                                 macros,
                                 dpr,
                                 link_check,
+                                media.as_deref_mut(),
+                                doc_path,
+                                vault_root,
                                 &mut link_hits,
                             );
                         } else {
@@ -3965,6 +4009,9 @@ impl LivePreviewEditor {
         palette: &ThemePalette,
         dpr: f32,
         link_check: LinkCheck<'_>,
+        media: Option<&mut MediaRenderer>,
+        doc_path: Option<&Path>,
+        vault_root: Option<&Path>,
         visual_rows: &mut Vec<VisualRow>,
         hover_pointer: &mut bool,
     ) -> f32 {
@@ -3986,6 +4033,9 @@ impl LivePreviewEditor {
             palette,
             dpr,
             link_check,
+            media,
+            doc_path,
+            vault_root,
             true,
             hover_pointer,
             Some(&mut table_link_hits),
@@ -4026,6 +4076,9 @@ impl LivePreviewEditor {
         palette: &ThemePalette,
         dpr: f32,
         link_check: LinkCheck<'_>,
+        media: Option<&mut MediaRenderer>,
+        doc_path: Option<&Path>,
+        vault_root: Option<&Path>,
         visual_rows: &mut Vec<VisualRow>,
         cursor_rect_out: &mut Option<Rect>,
     ) -> f32 {
@@ -4126,6 +4179,9 @@ impl LivePreviewEditor {
                 palette,
                 dpr,
                 link_check,
+                media,
+                doc_path,
+                vault_root,
                 false,
                 &mut dummy_hover,
                 None,
@@ -4161,6 +4217,9 @@ impl LivePreviewEditor {
         palette: &ThemePalette,
         dpr: f32,
         link_check: LinkCheck<'_>,
+        mut media: Option<&mut MediaRenderer>,
+        doc_path: Option<&Path>,
+        vault_root: Option<&Path>,
         visual_rows: &mut Vec<VisualRow>,
         cursor_rect_out: &mut Option<Rect>,
     ) -> f32 {
@@ -4253,8 +4312,22 @@ impl LivePreviewEditor {
                 )
         });
 
-        // Fast path: no rendered inline math on this line -> single rich LayoutJob with native wrapping
-        if !has_inline_math || !any_rendered_math {
+        let any_rendered_image = media.is_some()
+            && block.inlines.iter().any(|s| match &s.kind {
+                InlineSpanKind::Image { target, .. } => {
+                    is_image_target(target)
+                        && !span_contains_cursor(
+                            line_start + s.start,
+                            line_start + s.end,
+                            doc.cursor_byte,
+                            selection,
+                        )
+                }
+                _ => false,
+            });
+
+        // Fast path: no rendered inline math or image on this line -> single rich LayoutJob with native wrapping
+        if (!has_inline_math || !any_rendered_math) && !any_rendered_image {
             let hide_prefix =
                 if !block_active && prefix_marker_len > 0 && prefix_marker_len <= line_text.len() {
                     prefix_marker_len
@@ -4423,6 +4496,24 @@ impl LivePreviewEditor {
                 msg: String,
                 inner_start: usize,
                 inner_end: usize,
+            },
+            EmbeddedImg {
+                tex_id: TextureId,
+                w: f32,
+                h: f32,
+                caption: Option<String>,
+                inner_start: usize,
+                inner_end: usize,
+                display_break: bool,
+            },
+            EmbeddedImgPlaceholder {
+                msg: String,
+                is_error: bool,
+                w: f32,
+                h: f32,
+                inner_start: usize,
+                inner_end: usize,
+                display_break: bool,
             },
         }
 
@@ -4684,29 +4775,110 @@ impl LivePreviewEditor {
                     alt_end,
                     target,
                     is_wiki,
-                    ..
+                    width,
                 } => {
-                    let broken = !link_check.is_valid(target);
                     if active_span {
                         push_tokenized(&mut segs, span.start, span.end, FlowStyle::Dim);
                     } else {
-                        let (s, e) = if *alt_end > *alt_start {
-                            (*alt_start, *alt_end)
-                        } else {
-                            (span.start, span.end)
-                        };
-                        push_tokenized(
-                            &mut segs,
-                            s,
-                            e,
-                            FlowStyle::Link {
-                                payload: Some(LinkPayload::Url {
-                                    target: target.clone(),
-                                    is_wikilink: *is_wiki,
-                                }),
-                                broken,
-                            },
-                        );
+                        let inner_start = (abs_s + 2).min(abs_e);
+                        let inner_end = abs_e.saturating_sub(1).max(inner_start);
+                        match load_inline_image_state(
+                            ui.ctx(),
+                            media.as_deref_mut(),
+                            target,
+                            doc_path,
+                            vault_root,
+                        ) {
+                            InlineImageState::Ready { texture, size_px } => {
+                                let (final_w, draw_h, display_break) =
+                                    fit_embedded_image_size(size_px, *width, max_width, 680.0);
+                                let caption = inline_image_caption(
+                                    &line_text,
+                                    *alt_start,
+                                    *alt_end,
+                                    target,
+                                    *is_wiki,
+                                );
+                                segs.push(Seg {
+                                    byte_start: abs_s,
+                                    byte_end: abs_e,
+                                    kind: SegKind::EmbeddedImg {
+                                        tex_id: texture.id(),
+                                        w: final_w,
+                                        h: draw_h,
+                                        caption,
+                                        inner_start,
+                                        inner_end,
+                                        display_break,
+                                    },
+                                });
+                            }
+                            InlineImageState::Loading => {
+                                segs.push(Seg {
+                                    byte_start: abs_s,
+                                    byte_end: abs_e,
+                                    kind: SegKind::EmbeddedImgPlaceholder {
+                                        msg: "正在加载图片…".to_string(),
+                                        is_error: false,
+                                        w: max_width.min(320.0),
+                                        h: 96.0,
+                                        inner_start,
+                                        inner_end,
+                                        display_break: true,
+                                    },
+                                });
+                            }
+                            InlineImageState::Failed(err) => {
+                                segs.push(Seg {
+                                    byte_start: abs_s,
+                                    byte_end: abs_e,
+                                    kind: SegKind::EmbeddedImgPlaceholder {
+                                        msg: format!("图片加载失败: {err}"),
+                                        is_error: true,
+                                        w: max_width,
+                                        h: 40.0,
+                                        inner_start,
+                                        inner_end,
+                                        display_break: true,
+                                    },
+                                });
+                            }
+                            InlineImageState::Missing => {
+                                segs.push(Seg {
+                                    byte_start: abs_s,
+                                    byte_end: abs_e,
+                                    kind: SegKind::EmbeddedImgPlaceholder {
+                                        msg: format!("⚠  未找到图片: {target}"),
+                                        is_error: true,
+                                        w: max_width,
+                                        h: 40.0,
+                                        inner_start,
+                                        inner_end,
+                                        display_break: true,
+                                    },
+                                });
+                            }
+                            InlineImageState::NotImage => {
+                                let broken = !link_check.is_valid(target);
+                                let (s, e) = if *alt_end > *alt_start {
+                                    (*alt_start, *alt_end)
+                                } else {
+                                    (span.start, span.end)
+                                };
+                                push_tokenized(
+                                    &mut segs,
+                                    s,
+                                    e,
+                                    FlowStyle::Link {
+                                        payload: Some(LinkPayload::Url {
+                                            target: target.clone(),
+                                            is_wikilink: *is_wiki,
+                                        }),
+                                        broken,
+                                    },
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -4750,6 +4922,21 @@ impl LivePreviewEditor {
             },
             ErrPill {
                 msg: String,
+                inner_start: usize,
+                inner_end: usize,
+            },
+            EmbeddedImg {
+                tex_id: TextureId,
+                h: f32,
+                caption: Option<String>,
+                inner_start: usize,
+                inner_end: usize,
+                display_break: bool,
+            },
+            EmbeddedImgPlaceholder {
+                msg: String,
+                is_error: bool,
+                h: f32,
                 inner_start: usize,
                 inner_end: usize,
             },
@@ -4888,6 +5075,106 @@ impl LivePreviewEditor {
                             FontId::proportional(font_size * 0.8),
                             palette.danger,
                         );
+                        pieces.push(RowPiece::MathInline {
+                            rect,
+                            inner_start,
+                            inner_end,
+                        });
+                    }
+                    PendingData::EmbeddedImg {
+                        tex_id,
+                        h,
+                        caption,
+                        inner_start,
+                        inner_end,
+                        display_break,
+                    } => {
+                        let top_y = if display_break {
+                            row_top + 4.0
+                        } else {
+                            baseline_y - item.ascent
+                        };
+                        let rect = Rect::from_min_size(
+                            Pos2::new(item.piece_x, top_y),
+                            Vec2::new(item.w, h),
+                        );
+                        let hovered = ui
+                            .input(|i| i.pointer.hover_pos())
+                            .is_some_and(|p| rect.contains(p));
+                        painter.rect_filled(rect, CornerRadius::same(6), palette.bg_code);
+                        painter.image(
+                            tex_id,
+                            rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        let border_color = if hovered {
+                            palette.accent
+                        } else {
+                            palette.border
+                        };
+                        painter.rect_stroke(
+                            rect,
+                            CornerRadius::same(6),
+                            Stroke::new(1.0, border_color),
+                            StrokeKind::Inside,
+                        );
+                        if let Some(cap) = caption {
+                            painter.text(
+                                Pos2::new(rect.center().x, rect.bottom() + 11.0),
+                                Align2::CENTER_CENTER,
+                                cap,
+                                FontId::proportional(11.5),
+                                palette.text_muted,
+                            );
+                        }
+                        pieces.push(RowPiece::MathInline {
+                            rect,
+                            inner_start,
+                            inner_end,
+                        });
+                    }
+                    PendingData::EmbeddedImgPlaceholder {
+                        msg,
+                        is_error,
+                        h,
+                        inner_start,
+                        inner_end,
+                    } => {
+                        let rect = Rect::from_min_size(
+                            Pos2::new(item.piece_x, row_top + 4.0),
+                            Vec2::new(item.w, h),
+                        );
+                        painter.rect_filled(rect, CornerRadius::same(7), palette.bg_code);
+                        let stroke_c = if is_error {
+                            palette.danger.gamma_multiply(0.5)
+                        } else {
+                            palette.border
+                        };
+                        painter.rect_stroke(
+                            rect,
+                            CornerRadius::same(7),
+                            Stroke::new(1.0, stroke_c),
+                            StrokeKind::Inside,
+                        );
+                        if is_error {
+                            let clip = rect.shrink2(Vec2::new(12.0, 2.0));
+                            painter.with_clip_rect(clip).text(
+                                Pos2::new(rect.left() + 12.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                msg,
+                                FontId::proportional(12.0),
+                                palette.danger,
+                            );
+                        } else {
+                            painter.text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                msg,
+                                FontId::proportional(12.0),
+                                palette.text_muted,
+                            );
+                        }
                         pieces.push(RowPiece::MathInline {
                             rect,
                             inner_start,
@@ -5243,6 +5530,149 @@ impl LivePreviewEditor {
                     });
                     x += w;
                     current_row_byte_end = seg.byte_end;
+                }
+                SegKind::EmbeddedImg {
+                    tex_id,
+                    w,
+                    h,
+                    caption,
+                    inner_start,
+                    inner_end,
+                    display_break,
+                } => {
+                    let cap_h = if caption.is_some() { 20.0 } else { 0.0 };
+                    let needs_wrap =
+                        display_break || (x > x_start && x + w > x_start + max_width);
+                    if needs_wrap && !pending.is_empty() {
+                        let rh = flush_row(
+                            &mut pending,
+                            row_top,
+                            row_max_ascent,
+                            row_max_descent,
+                            current_row_byte_start,
+                            current_row_byte_end,
+                            visual_rows,
+                            cursor_rect_out,
+                        );
+                        row_top += rh;
+                        total_height += rh;
+                        x = x_start;
+                        row_max_ascent = text_baseline_from_top;
+                        row_max_descent = font_size * 0.38;
+                        current_row_byte_start = seg.byte_start;
+                    }
+                    let piece_x = if display_break {
+                        x_start + (max_width - w).max(0.0) * 0.5
+                    } else {
+                        x
+                    };
+                    let (ascent, descent) = if display_break {
+                        (h + 4.0, cap_h + 6.0)
+                    } else {
+                        ((h * 0.85).max(text_baseline_from_top), (h * 0.15).max(font_size * 0.38))
+                    };
+                    row_max_ascent = row_max_ascent.max(ascent);
+                    row_max_descent = row_max_descent.max(descent);
+                    pending.push(PendingDraw {
+                        piece_x,
+                        w,
+                        ascent,
+                        byte_start: seg.byte_start,
+                        byte_end: seg.byte_end,
+                        data: PendingData::EmbeddedImg {
+                            tex_id,
+                            h,
+                            caption,
+                            inner_start,
+                            inner_end,
+                            display_break,
+                        },
+                    });
+                    x += w;
+                    current_row_byte_end = seg.byte_end;
+                    if display_break {
+                        let rh = flush_row(
+                            &mut pending,
+                            row_top,
+                            row_max_ascent,
+                            row_max_descent,
+                            current_row_byte_start,
+                            current_row_byte_end,
+                            visual_rows,
+                            cursor_rect_out,
+                        );
+                        row_top += rh;
+                        total_height += rh;
+                        x = x_start;
+                        row_max_ascent = text_baseline_from_top;
+                        row_max_descent = font_size * 0.38;
+                        current_row_byte_start = seg.byte_end;
+                    }
+                }
+                SegKind::EmbeddedImgPlaceholder {
+                    msg,
+                    is_error,
+                    w,
+                    h,
+                    inner_start,
+                    inner_end,
+                    display_break,
+                } => {
+                    if display_break && !pending.is_empty() {
+                        let rh = flush_row(
+                            &mut pending,
+                            row_top,
+                            row_max_ascent,
+                            row_max_descent,
+                            current_row_byte_start,
+                            current_row_byte_end,
+                            visual_rows,
+                            cursor_rect_out,
+                        );
+                        row_top += rh;
+                        total_height += rh;
+                        x = x_start;
+                        row_max_ascent = text_baseline_from_top;
+                        row_max_descent = font_size * 0.38;
+                        current_row_byte_start = seg.byte_start;
+                    }
+                    let piece_x = x_start + (max_width - w).max(0.0) * 0.5;
+                    row_max_ascent = row_max_ascent.max(h + 4.0);
+                    row_max_descent = row_max_descent.max(6.0);
+                    pending.push(PendingDraw {
+                        piece_x,
+                        w,
+                        ascent: h + 4.0,
+                        byte_start: seg.byte_start,
+                        byte_end: seg.byte_end,
+                        data: PendingData::EmbeddedImgPlaceholder {
+                            msg,
+                            is_error,
+                            h,
+                            inner_start,
+                            inner_end,
+                        },
+                    });
+                    x += w;
+                    current_row_byte_end = seg.byte_end;
+                    if display_break {
+                        let rh = flush_row(
+                            &mut pending,
+                            row_top,
+                            row_max_ascent,
+                            row_max_descent,
+                            current_row_byte_start,
+                            current_row_byte_end,
+                            visual_rows,
+                            cursor_rect_out,
+                        );
+                        row_top += rh;
+                        total_height += rh;
+                        x = x_start;
+                        row_max_ascent = text_baseline_from_top;
+                        row_max_descent = font_size * 0.38;
+                        current_row_byte_start = seg.byte_end;
+                    }
                 }
             }
         }
@@ -6692,6 +7122,90 @@ fn build_table_source_job(
     job
 }
 
+enum InlineImageState {
+    NotImage,
+    Ready {
+        texture: egui::TextureHandle,
+        size_px: Vec2,
+    },
+    Loading,
+    Failed(String),
+    Missing,
+}
+
+fn load_inline_image_state(
+    ctx: &egui::Context,
+    media: Option<&mut MediaRenderer>,
+    target: &str,
+    doc_path: Option<&Path>,
+    vault_root: Option<&Path>,
+) -> InlineImageState {
+    let Some(media) = media else {
+        return InlineImageState::NotImage;
+    };
+    let resolved = media.resolve_embed_path_cached(target, doc_path, vault_root);
+    match resolved {
+        Some(path) if is_image_path(&path) => match media.get_image_async(ctx, &path) {
+            ImageSnapshot::Ready { texture, size_px } => {
+                InlineImageState::Ready { texture, size_px }
+            }
+            ImageSnapshot::Loading => InlineImageState::Loading,
+            ImageSnapshot::Failed(e) => InlineImageState::Failed(e),
+        },
+        Some(_) => InlineImageState::NotImage,
+        None if is_image_target(target) => InlineImageState::Missing,
+        None => InlineImageState::NotImage,
+    }
+}
+
+fn fit_embedded_image_size(
+    px_sz: Vec2,
+    width_opt: Option<f32>,
+    max_width: f32,
+    max_height: f32,
+) -> (f32, f32, bool) {
+    let target_w = width_opt
+        .map(|w| w.min(max_width).max(8.0))
+        .unwrap_or(max_width);
+    let nat_w = px_sz.x.max(1.0);
+    let aspect = (px_sz.y / nat_w).clamp(0.1, 6.0);
+    let draw_w = nat_w.min(target_w);
+    let draw_h = (draw_w * aspect).min(max_height);
+    let final_w = if draw_w * aspect > max_height {
+        draw_h / aspect
+    } else {
+        draw_w
+    };
+    let display_break = final_w > 64.0 || draw_h > 48.0;
+    (final_w, draw_h, display_break)
+}
+
+fn inline_image_caption(
+    text: &str,
+    alt_start: usize,
+    alt_end: usize,
+    target: &str,
+    is_wiki: bool,
+) -> Option<String> {
+    if alt_end <= alt_start || alt_end > text.len() {
+        return None;
+    }
+    let raw = text[alt_start..alt_end].trim();
+    if raw.is_empty() || (is_wiki && raw == target.trim()) {
+        return None;
+    }
+    let cleaned = if is_wiki {
+        raw.to_string()
+    } else {
+        let (alt, _) = crate::document::parse_alt_and_width(raw);
+        if alt.is_empty() {
+            return None;
+        }
+        alt
+    };
+    Some(cleaned)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_rendered_table_box(
     ui: &Ui,
@@ -6709,6 +7223,9 @@ fn paint_rendered_table_box(
     palette: &ThemePalette,
     dpr: f32,
     link_check: LinkCheck<'_>,
+    mut media: Option<&mut MediaRenderer>,
+    doc_path: Option<&Path>,
+    vault_root: Option<&Path>,
     interactive_hover: bool,
     hover_pointer: &mut bool,
     mut link_hits_out: Option<&mut Vec<LinkHit>>,
@@ -6797,10 +7314,12 @@ fn paint_rendered_table_box(
     enum TableFlowKind {
         Galley(Arc<Galley>),
         Img(TextureId),
+        EmbeddedImg(TextureId),
     }
 
     let layout_cell = |ui: &Ui,
                        math_renderer: &mut MathRenderer,
+                       media: &mut Option<&mut MediaRenderer>,
                        cell: &str,
                        cell_w: f32,
                        is_header: bool|
@@ -6810,13 +7329,17 @@ fn paint_rendered_table_box(
         let has_math = spans
             .iter()
             .any(|s| matches!(s.kind, InlineSpanKind::Math { .. }));
+        let has_image = media.is_some()
+            && spans
+                .iter()
+                .any(|s| matches!(&s.kind, InlineSpanKind::Image { target, .. } if is_image_target(target)));
         let base_color = if is_header {
             palette.heading
         } else {
             palette.text_primary
         };
 
-        if !has_math {
+        if !has_math && !has_image {
             let (mut job, collapsed_map) = build_inline_rich_job(
                 cell,
                 &spans,
@@ -7196,32 +7719,131 @@ fn paint_rendered_table_box(
                     alt_end,
                     target,
                     is_wiki,
-                    ..
-                } => {
-                    let broken = !link_check.is_valid(target);
-                    let lbl = if *alt_end > *alt_start {
-                        &cell[*alt_start..*alt_end]
-                    } else {
-                        target.as_str()
-                    };
-                    let mut fmt = link_text_format(base_font.clone(), palette, broken);
-                    fmt.italics = true;
-                    push_text(
-                        ui,
-                        lbl,
-                        fmt,
-                        Some(LinkPayload::Url {
-                            target: target.clone(),
-                            is_wikilink: *is_wiki,
-                        }),
-                        &mut flow_rows,
-                        &mut row_heights,
-                        &mut cur_row,
-                        &mut max_asc,
-                        &mut max_desc,
-                        &mut x,
-                    );
-                }
+                    width,
+                } => match load_inline_image_state(
+                    ui.ctx(),
+                    media.as_deref_mut(),
+                    target,
+                    doc_path,
+                    vault_root,
+                ) {
+                    InlineImageState::Ready { texture, size_px } => {
+                        let (iw, ih, display_break) =
+                            fit_embedded_image_size(size_px, *width, inner_w, 220.0);
+                        if display_break && !cur_row.is_empty() {
+                            flush(
+                                &mut flow_rows,
+                                &mut row_heights,
+                                &mut cur_row,
+                                &mut max_asc,
+                                &mut max_desc,
+                                &mut x,
+                            );
+                        } else if !cur_row.is_empty() && x + iw > inner_w {
+                            flush(
+                                &mut flow_rows,
+                                &mut row_heights,
+                                &mut cur_row,
+                                &mut max_asc,
+                                &mut max_desc,
+                                &mut x,
+                            );
+                        }
+                        let asc = if display_break {
+                            ih + 2.0
+                        } else {
+                            (ih * 0.85).max(base_asc)
+                        };
+                        let desc = if display_break {
+                            2.0
+                        } else {
+                            (ih * 0.15).max(base_desc)
+                        };
+                        max_asc = max_asc.max(asc);
+                        max_desc = max_desc.max(desc);
+                        cur_row.push(TableFlowItem {
+                            x_off: x,
+                            w: iw,
+                            h: ih,
+                            ascent: asc,
+                            kind: TableFlowKind::EmbeddedImg(texture.id()),
+                            link: None,
+                        });
+                        x += iw;
+                        if display_break {
+                            flush(
+                                &mut flow_rows,
+                                &mut row_heights,
+                                &mut cur_row,
+                                &mut max_asc,
+                                &mut max_desc,
+                                &mut x,
+                            );
+                        }
+                    }
+                    InlineImageState::Loading => {
+                        push_text(
+                            ui,
+                            "加载图片…",
+                            TextFormat {
+                                font_id: base_font.clone(),
+                                color: palette.text_muted,
+                                italics: true,
+                                ..Default::default()
+                            },
+                            None,
+                            &mut flow_rows,
+                            &mut row_heights,
+                            &mut cur_row,
+                            &mut max_asc,
+                            &mut max_desc,
+                            &mut x,
+                        );
+                    }
+                    InlineImageState::Failed(_) | InlineImageState::Missing => {
+                        push_text(
+                            ui,
+                            &format!("[缺少图片: {target}]"),
+                            TextFormat {
+                                font_id: base_font.clone(),
+                                color: palette.danger,
+                                ..Default::default()
+                            },
+                            None,
+                            &mut flow_rows,
+                            &mut row_heights,
+                            &mut cur_row,
+                            &mut max_asc,
+                            &mut max_desc,
+                            &mut x,
+                        );
+                    }
+                    InlineImageState::NotImage => {
+                        let broken = !link_check.is_valid(target);
+                        let lbl = if *alt_end > *alt_start {
+                            &cell[*alt_start..*alt_end]
+                        } else {
+                            target.as_str()
+                        };
+                        let mut fmt = link_text_format(base_font.clone(), palette, broken);
+                        fmt.italics = true;
+                        push_text(
+                            ui,
+                            lbl,
+                            fmt,
+                            Some(LinkPayload::Url {
+                                target: target.clone(),
+                                is_wikilink: *is_wiki,
+                            }),
+                            &mut flow_rows,
+                            &mut row_heights,
+                            &mut cur_row,
+                            &mut max_asc,
+                            &mut max_desc,
+                            &mut x,
+                        );
+                    }
+                },
             }
             pos = span.end;
         }
@@ -7262,7 +7884,8 @@ fn paint_rendered_table_box(
     let mut header_cells = Vec::with_capacity(num_cols);
     let mut header_h = cell_font_size * 1.45;
     for (c, h_txt) in headers.iter().enumerate() {
-        let (content, ch) = layout_cell(ui, math_renderer, h_txt, col_widths[c], true);
+        let (content, ch) =
+            layout_cell(ui, math_renderer, &mut media, h_txt, col_widths[c], true);
         header_h = header_h.max(ch);
         header_cells.push(content);
     }
@@ -7274,7 +7897,8 @@ fn paint_rendered_table_box(
         let mut rh = cell_font_size * 1.45;
         for c in 0..num_cols {
             let txt = row.get(c).map(|s| s.as_str()).unwrap_or("");
-            let (content, ch) = layout_cell(ui, math_renderer, txt, col_widths[c], false);
+            let (content, ch) =
+                layout_cell(ui, math_renderer, &mut media, txt, col_widths[c], false);
             rh = rh.max(ch);
             r_cells.push(content);
         }
@@ -7384,6 +8008,25 @@ fn paint_rendered_table_box(
                                     rect,
                                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                                     Color32::WHITE,
+                                );
+                            }
+                            TableFlowKind::EmbeddedImg(tex_id) => {
+                                let rect = Rect::from_min_size(
+                                    Pos2::new(x_shift + it.x_off, baseline_y - it.ascent),
+                                    Vec2::new(it.w, it.h),
+                                );
+                                painter.rect_filled(rect, CornerRadius::same(4), palette.bg_code);
+                                painter.image(
+                                    *tex_id,
+                                    rect,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                                painter.rect_stroke(
+                                    rect,
+                                    CornerRadius::same(4),
+                                    Stroke::new(1.0, palette.border),
+                                    StrokeKind::Inside,
                                 );
                             }
                         }
@@ -8117,6 +8760,7 @@ fn append_highlighted_line(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn paint_callout_math_paragraph(
     ui: &Ui,
     painter: &Painter,
@@ -8132,11 +8776,25 @@ fn paint_callout_math_paragraph(
     macros: &MacroRegistry,
     dpr: f32,
     link_check: LinkCheck<'_>,
+    mut media: Option<&mut MediaRenderer>,
+    doc_path: Option<&Path>,
+    vault_root: Option<&Path>,
     link_hits: &mut Vec<LinkHit>,
 ) -> f32 {
     enum Piece {
         Text(Arc<Galley>, f32, f32, Option<LinkPayload>),
         Math(egui::TextureId, Vec2, f32),
+        EmbeddedImg {
+            tex_id: egui::TextureId,
+            size: Vec2,
+            caption: Option<String>,
+            display_break: bool,
+        },
+        ImgPlaceholder {
+            msg: String,
+            is_error: bool,
+            size: Vec2,
+        },
     }
     let mut pieces: Vec<Piece> = Vec::new();
     let base_fmt = TextFormat {
@@ -8204,12 +8862,60 @@ fn paint_callout_math_paragraph(
                 let broken = !link_check.is_valid(url);
                 push_txt(ui, &text[*label_start..*label_end], link_text_format(editor_fonts.regular(font_size), palette, broken), Some(LinkPayload::Url { target: url.clone(), is_wikilink: false }), &mut pieces);
             }
-            InlineSpanKind::Image { alt_start, alt_end, target, is_wiki, .. } => {
-                let broken = !link_check.is_valid(target);
-                let lbl = if *alt_end > *alt_start { &text[*alt_start..*alt_end] } else { target.as_str() };
-                let mut fmt = link_text_format(editor_fonts.regular(font_size), palette, broken);
-                fmt.italics = true;
-                push_txt(ui, lbl, fmt, Some(LinkPayload::Url { target: target.clone(), is_wikilink: *is_wiki }), &mut pieces);
+            InlineSpanKind::Image { alt_start, alt_end, target, is_wiki, width } => {
+                match load_inline_image_state(
+                    ui.ctx(),
+                    media.as_deref_mut(),
+                    target,
+                    doc_path,
+                    vault_root,
+                ) {
+                    InlineImageState::Ready { texture, size_px } => {
+                        let (iw, ih, display_break) =
+                            fit_embedded_image_size(size_px, *width, max_width, 520.0);
+                        let caption = inline_image_caption(
+                            text,
+                            *alt_start,
+                            *alt_end,
+                            target,
+                            *is_wiki,
+                        );
+                        pieces.push(Piece::EmbeddedImg {
+                            tex_id: texture.id(),
+                            size: Vec2::new(iw, ih),
+                            caption,
+                            display_break,
+                        });
+                    }
+                    InlineImageState::Loading => {
+                        pieces.push(Piece::ImgPlaceholder {
+                            msg: "正在加载图片…".to_string(),
+                            is_error: false,
+                            size: Vec2::new(max_width.min(280.0), 80.0),
+                        });
+                    }
+                    InlineImageState::Failed(err) => {
+                        pieces.push(Piece::ImgPlaceholder {
+                            msg: format!("图片加载失败: {err}"),
+                            is_error: true,
+                            size: Vec2::new(max_width, 36.0),
+                        });
+                    }
+                    InlineImageState::Missing => {
+                        pieces.push(Piece::ImgPlaceholder {
+                            msg: format!("⚠  未找到图片: {target}"),
+                            is_error: true,
+                            size: Vec2::new(max_width, 36.0),
+                        });
+                    }
+                    InlineImageState::NotImage => {
+                        let broken = !link_check.is_valid(target);
+                        let lbl = if *alt_end > *alt_start { &text[*alt_start..*alt_end] } else { target.as_str() };
+                        let mut fmt = link_text_format(editor_fonts.regular(font_size), palette, broken);
+                        fmt.italics = true;
+                        push_txt(ui, lbl, fmt, Some(LinkPayload::Url { target: target.clone(), is_wikilink: *is_wiki }), &mut pieces);
+                    }
+                }
             }
         }
         cur = sp.end;
@@ -8224,20 +8930,40 @@ fn paint_callout_math_paragraph(
     let mut asc = font_size * 0.86;
     let mut desc = font_size * 0.36;
     for p in pieces {
-        let (pw, pa, pd) = match &p {
-            Piece::Text(_, w, h, _) => (*w, font_size * 0.86, (h - font_size * 0.86).max(font_size * 0.36)),
-            Piece::Math(_, sz, base) => (sz.x, *base, (sz.y - *base).max(font_size * 0.30)),
+        let (pw, pa, pd, force_break) = match &p {
+            Piece::Text(_, w, h, _) => (*w, font_size * 0.86, (h - font_size * 0.86).max(font_size * 0.36), false),
+            Piece::Math(_, sz, base) => (sz.x, *base, (sz.y - *base).max(font_size * 0.30), false),
+            Piece::EmbeddedImg { size, caption, display_break, .. } => {
+                if *display_break {
+                    let cap_h = if caption.is_some() { 18.0 } else { 0.0 };
+                    (size.x, size.y + 4.0, cap_h + 4.0, true)
+                } else {
+                    (size.x, (size.y * 0.85).max(font_size * 0.86), (size.y * 0.15).max(font_size * 0.36), false)
+                }
+            }
+            Piece::ImgPlaceholder { size, .. } => (size.x, size.y + 4.0, 4.0, true),
         };
-        if !cur_row.is_empty() && x + pw > max_width {
+        if !cur_row.is_empty() && (force_break || x + pw > max_width) {
             rows.push((std::mem::take(&mut cur_row), asc, desc));
             x = 0.0;
             asc = font_size * 0.86;
             desc = font_size * 0.36;
         }
-        cur_row.push((x, p));
+        let ox = if force_break {
+            (max_width - pw).max(0.0) * 0.5
+        } else {
+            x
+        };
+        cur_row.push((ox, p));
         x += pw;
         asc = asc.max(pa);
         desc = desc.max(pd);
+        if force_break {
+            rows.push((std::mem::take(&mut cur_row), asc, desc));
+            x = 0.0;
+            asc = font_size * 0.86;
+            desc = font_size * 0.36;
+        }
     }
     if !cur_row.is_empty() {
         rows.push((cur_row, asc, desc));
@@ -8261,6 +8987,43 @@ fn paint_callout_math_paragraph(
                 Piece::Math(tid, sz, m_base) => {
                     let rect = Rect::from_min_size(Pos2::new(x_start + ox, base_y - m_base), sz);
                     painter.image(tid, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                }
+                Piece::EmbeddedImg { tex_id, size, caption, display_break } => {
+                    let top_y = if display_break {
+                        ry + 4.0
+                    } else {
+                        base_y - (size.y * 0.85).max(font_size * 0.86)
+                    };
+                    let rect = Rect::from_min_size(Pos2::new(x_start + ox, top_y), size);
+                    painter.rect_filled(rect, CornerRadius::same(5), palette.bg_code);
+                    painter.image(tex_id, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                    painter.rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, palette.border), StrokeKind::Inside);
+                    if let Some(cap) = caption {
+                        painter.text(
+                            Pos2::new(rect.center().x, rect.bottom() + 9.0),
+                            Align2::CENTER_CENTER,
+                            cap,
+                            FontId::proportional(11.0),
+                            palette.text_muted,
+                        );
+                    }
+                }
+                Piece::ImgPlaceholder { msg, is_error, size } => {
+                    let rect = Rect::from_min_size(Pos2::new(x_start + ox, ry + 4.0), size);
+                    painter.rect_filled(rect, CornerRadius::same(6), palette.bg_code);
+                    painter.rect_stroke(
+                        rect,
+                        CornerRadius::same(6),
+                        Stroke::new(1.0, if is_error { palette.danger.gamma_multiply(0.5) } else { palette.border }),
+                        StrokeKind::Inside,
+                    );
+                    painter.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        msg,
+                        FontId::proportional(11.5),
+                        if is_error { palette.danger } else { palette.text_muted },
+                    );
                 }
             }
         }
@@ -9590,6 +10353,141 @@ mod tests {
         // Option+Delete deletes next word forward cleanly
         send_key(&mut editor, &mut doc, &mut math_renderer, Key::Delete, true, false);
         assert_eq!(doc.full_text(), "alpha(beta) $$E=mc$$ gamma");
+    }
+
+    #[test]
+    fn inline_image_renders_preview_instead_of_link_text() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/agy-scratch/obsidian_rs_inline_editor_test_{}",
+            std::process::id()
+        ));
+        let assets = dir.join("assets");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&assets).unwrap();
+        let note_path = dir.join("test.md");
+        let img_path = assets.join("Pasted image 20261230-124812.png");
+        let (w, h) = (80u32, 48u32);
+        let rgba = vec![180u8; (w * h * 4) as usize];
+        {
+            let f = std::fs::File::create(&img_path).unwrap();
+            let mut enc = png::Encoder::new(f, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&rgba).unwrap();
+        }
+        std::fs::write(
+            &note_path,
+            "and through the graph ![[assets/Pasted image 20261230-124812.png]]\n\nnext line\n",
+        )
+        .unwrap();
+
+        let ctx = egui::Context::default();
+        let palette = ThemePalette::nordic_paper();
+        let macros = MacroRegistry::new();
+        let mut math_renderer = MathRenderer::new();
+        let mut media = MediaRenderer::new();
+        media.set_vault_root(Some(dir.clone()));
+        let editor_id = egui::Id::unique(("test_editor", "inline_image_preview"));
+
+        let mut doc = Document::new(&std::fs::read_to_string(&note_path).unwrap());
+        // Cursor sits on `next line`, matching the user screenshot where line 0 is collapsed.
+        doc.set_cursor(doc.len_bytes(), false);
+        let mut editor = LivePreviewEditor::new();
+        let font_fam = FontFamily::Proportional;
+        let editor_fonts = EditorFonts {
+            regular: font_fam.clone(),
+            bold: font_fam,
+        };
+
+        let mut run_frame = |editor: &mut LivePreviewEditor, doc: &mut Document, media: &mut MediaRenderer| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    media.begin_frame(ui.ctx());
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let mut extra = EditorExtra {
+                            doc_path: Some(&note_path),
+                            vault_root: Some(&dir),
+                            media: Some(media),
+                            allow_scroll: true,
+                            smart_pairing: true,
+                            attachments_folder: "assets",
+                            valid_links: None,
+                        };
+                        editor.ui_with_extra(
+                            ui,
+                            doc,
+                            &mut math_renderer,
+                            &macros,
+                            &palette,
+                            16.0,
+                            &editor_fonts,
+                            820.0,
+                            true,
+                            true,
+                            editor_id,
+                            &mut extra,
+                        );
+                    });
+                },
+            );
+            let new_tex_ids: Vec<TextureId> = out
+                .textures_delta
+                .set
+                .iter()
+                .map(|(id, _)| *id)
+                .filter(|id| *id != TextureId::Managed(0))
+                .collect();
+            let mesh_tex_ids: Vec<TextureId> = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Mesh(m) => Some(m.texture_id),
+                    _ => None,
+                })
+                .collect();
+            out.textures_delta.clear();
+            (new_tex_ids, mesh_tex_ids)
+        };
+
+        // Wait until async image decode completes and uploads its texture.
+        let mut img_tex_id = None;
+        let mut rendered_img_mesh = false;
+        for _ in 0..40 {
+            let (new_tex, mesh_tex) = run_frame(&mut editor, &mut doc, &mut media);
+            if img_tex_id.is_none() {
+                img_tex_id = new_tex.into_iter().next();
+            }
+            if let Some(tid) = img_tex_id {
+                if mesh_tex.contains(&tid) {
+                    rendered_img_mesh = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(rendered_img_mesh, "expected inline image texture mesh to be painted");
+        let collapsed_h = editor.cached_heights[0];
+        assert!(
+            collapsed_h > 70.0,
+            "expected paragraph with inline image to expand height (>70pt), got {collapsed_h}"
+        );
+
+        // Moving the cursor inside the image span should reveal raw source text instead.
+        doc.set_cursor(26, false);
+        let (_, expanded_meshes) = run_frame(&mut editor, &mut doc, &mut media);
+        if let Some(tid) = img_tex_id {
+            assert!(
+                !expanded_meshes.contains(&tid),
+                "active image span should show raw markdown source, not image mesh"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -1431,7 +1431,7 @@ pub fn parse_page_fragment(target: &str) -> (String, Option<usize>) {
     }
 }
 
-fn parse_alt_and_width(alt_raw: &str) -> (String, Option<f32>) {
+pub fn parse_alt_and_width(alt_raw: &str) -> (String, Option<f32>) {
     let trimmed = alt_raw.trim();
     if let Some((left, right)) = trimmed.rsplit_once('|') {
         if let Some(w) = parse_embed_width(right) {
@@ -2450,6 +2450,7 @@ fn split_table_cells(line: &str) -> Vec<String> {
     let mut i = 0;
     let mut in_code = false;
     let mut in_math = false;
+    let mut wiki_depth = 0usize;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -2477,7 +2478,25 @@ fn split_table_cells(line: &str) -> Vec<String> {
             i += 1;
             continue;
         }
-        if b == b'|' && !in_code && !in_math {
+        if !in_code && !in_math && b == b'[' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            wiki_depth += 1;
+            cur.push_str("[[");
+            i += 2;
+            continue;
+        }
+        if !in_code
+            && !in_math
+            && wiki_depth > 0
+            && b == b']'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b']'
+        {
+            wiki_depth -= 1;
+            cur.push_str("]]");
+            i += 2;
+            continue;
+        }
+        if b == b'|' && !in_code && !in_math && wiki_depth == 0 {
             cells.push(cur.trim().to_string());
             cur.clear();
             i += 1;

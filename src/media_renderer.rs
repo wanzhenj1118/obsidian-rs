@@ -24,6 +24,31 @@ pub fn is_image_path(path: &Path) -> bool {
         })
 }
 
+pub fn is_external_media_url(target: &str) -> bool {
+    let low = target.trim().to_ascii_lowercase();
+    low.starts_with("http://")
+        || low.starts_with("https://")
+        || low.starts_with("data:")
+}
+
+/// Returns `true` when a raw Markdown/wikilink embed target (possibly with `#fragment`
+/// or percent-encoding) names a local image file.
+pub fn is_image_target(raw_target: &str) -> bool {
+    let (clean_path, _page) = crate::document::parse_page_fragment(raw_target);
+    let trimmed = clean_path.trim();
+    if trimmed.is_empty() || is_external_media_url(trimmed) {
+        return false;
+    }
+    if is_image_path(Path::new(trimmed)) {
+        return true;
+    }
+    if trimmed.contains('%') {
+        let decoded = crate::document::percent_decode(trimmed);
+        return is_image_path(Path::new(decoded.trim()));
+    }
+    false
+}
+
 pub fn is_markdown_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -32,6 +57,7 @@ pub fn is_markdown_path(path: &Path) -> bool {
 
 /// Resolve an embed target (`![[foo.png]]`, `![alt](../figs/bar.png)`, `![[paper.pdf#page=3]]`)
 /// against the active file's parent directory, the vault root, and finally a vault-wide stem/name lookup.
+/// Handles both raw spaces and percent-encoded paths (`%20`, UTF-8 `%E4%...`).
 pub fn resolve_embed_path(
     raw_target: &str,
     current_file: Option<&Path>,
@@ -40,9 +66,28 @@ pub fn resolve_embed_path(
     let (clean_path, _page) = crate::document::parse_page_fragment(raw_target);
     let normalized = clean_path.replace('\\', "/");
     let trimmed = normalized.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || is_external_media_url(trimmed) {
         return None;
     }
+
+    if let Some(found) = resolve_embed_path_once(trimmed, current_file, vault_root) {
+        return Some(found);
+    }
+    if trimmed.contains('%') {
+        let decoded = crate::document::percent_decode(trimmed);
+        let dec_trimmed = decoded.trim();
+        if dec_trimmed != trimmed && !dec_trimmed.is_empty() {
+            return resolve_embed_path_once(dec_trimmed, current_file, vault_root);
+        }
+    }
+    None
+}
+
+fn resolve_embed_path_once(
+    trimmed: &str,
+    current_file: Option<&Path>,
+    vault_root: Option<&Path>,
+) -> Option<PathBuf> {
 
     let as_path = Path::new(trimmed);
     if as_path.is_absolute() && as_path.is_file() {
@@ -1229,5 +1274,50 @@ mod tests {
         assert!(!media.images.contains_key(Path::new("/tmp/img_0.png")));
         assert!(media.images.contains_key(Path::new("/tmp/img_1.png")));
         assert!(media.images.contains_key(Path::new("/tmp/img_2.png")));
+    }
+
+    #[test]
+    fn resolves_images_with_spaces_and_percent_encoding() {
+        let dir = std::env::temp_dir().join(format!(
+            "obsidian_rs_resolve_test_{}",
+            std::process::id()
+        ));
+        let assets = dir.join("assets");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&assets).unwrap();
+        let note = dir.join("test.md");
+        std::fs::write(&note, "hello").unwrap();
+        let img = assets.join("Pasted image 20261230-124812.png");
+        std::fs::write(&img, b"fake").unwrap();
+
+        assert!(is_image_target("assets/Pasted image 20261230-124812.png"));
+        assert!(is_image_target("assets/Pasted%20image%2020261230-124812.png"));
+        assert!(!is_image_target("https://example.com/a.png"));
+        assert!(!is_image_target("paper.pdf#page=2"));
+
+        let r1 = resolve_embed_path(
+            "assets/Pasted image 20261230-124812.png",
+            Some(&note),
+            Some(&dir),
+        );
+        let r2 = resolve_embed_path(
+            "assets/Pasted%20image%2020261230-124812.png",
+            Some(&note),
+            Some(&dir),
+        );
+        let r3 = resolve_embed_path(
+            "Pasted image 20261230-124812.png",
+            Some(&note),
+            Some(&dir),
+        );
+        assert_eq!(r1.as_deref(), Some(img.as_path()));
+        assert_eq!(r2.as_deref(), Some(img.as_path()));
+        assert_eq!(r3.as_deref(), Some(img.as_path()));
+        assert_eq!(
+            resolve_embed_path("https://example.com/a.png", Some(&note), Some(&dir)),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
